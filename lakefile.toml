@@ -1,0 +1,14 @@
+name = "netsec"
+version = "0.1.0"
+defaultTargets = ["NetSec"]
+# A misspelled name in a theorem must be an error, not a silently universally quantified variable.
+leanOptions = { autoImplicit = false, relaxedAutoImplicit = false }
+
+# Pinned to the CSLib commit this project was set up against; its lean-toolchain matches ours.
+[[require]]
+name = "cslib"
+git = "https://github.com/leanprover/cslib"
+rev = "7c65eecf54868fa999d6ce08ab4f4b4f272b7c9c"
+
+[[lean_lib]]
+name = "NetSec"

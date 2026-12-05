@@ -1,0 +1,391 @@
+# NetSec: proving firewall isolation in Lean
+
+This project reads an `iptables-save` firewall configuration and proves security properties of it in Lean, such as "the guest network cannot open connections into the main LAN". The Lean kernel checks each proof step by step. Nothing rests on testing or sampling.
+
+It builds on [CSLib](https://github.com/leanprover/cslib) and uses its labelled transition systems (`LTS`) and its three-valued logic (`Kleene.Value`). The milestones ahead are planned in `PLAN.md` (in Chinese). `README.md` is the Chinese version of this document.
+
+## Contents
+
+1. What it can and cannot do
+2. Quick start
+3. How the pieces fit
+4. Layer 1: packet filter semantics (`PacketFilter.lean`)
+5. Layer 2: network reachability and isolation (`Topology.lean`)
+6. Layer 3: reading `iptables-save` (`Iptables.lean`)
+7. Example: a home router (`Examples/Home.lean`)
+8. What you have to trust
+9. Review record (2026-11-24, 2026-12-06)
+10. Known limitations
+11. How to add a theorem
+
+---
+
+## 1. What it can and cannot do
+
+**It can:**
+
+- **Prove isolation.** For example: a new connection that a guest opens never reaches the main LAN, whatever addresses the guest writes into the packet. The result covers every packet, not only the ones that were tested.
+- **Prove availability.** For example: the router always accepts a DNS query from the internet. This is how the example configuration turned out to run an open DNS resolver.
+- **Understand network interfaces.** Conditions such as `-i wan0` and `-o lan0` are decided by the interfaces that the packet actually crosses. A theorem can therefore tell guests from the internet by interface, without trusting the source address in the packet.
+- **Tolerate conditions it does not understand.** When a rule uses a condition that the model does not know (rate limits, ipsets, interface wildcards such as `eth+`), the proofs still hold; the conclusions only become more conservative.
+- **Cover port forwarding (DNAT).** Isolation proofs still hold after a packet's destination has been rewritten.
+
+**It cannot:**
+
+- Prove that the model equals the real iptables. The gap between the model and the real system needs human review; section 8 lists every assumption.
+- Handle routing, SNAT, the `mangle` table or a full connection-tracking table. See section 10.
+
+## 2. Quick start
+
+```powershell
+cd "E:\Claude Code\~CS_Lean\netsec"
+lake exe cache get      # first time only: download the Mathlib build cache
+lake build              # build and check every proof
+```
+
+Generate the Lean model from a firewall configuration:
+
+```powershell
+lake env lean --run scripts/GenConfig.lean examples/home.rules NetSec.HomeConfig NetSec/Examples/HomeConfig.lean
+```
+
+With only the rules file as an argument, it prints a summary and writes nothing. Regenerate the model every time the rules file changes; otherwise the theorems are still about the old configuration.
+
+After changing the reader, run its regression check:
+
+```powershell
+lake env lean --run scripts/TestIptables.lean
+```
+
+List the axioms that a theorem uses:
+
+```powershell
+lake env lean <a file containing #print axioms>
+```
+
+Recheck the proofs with two independent checkers (section 9.1). The first one replays every declaration in the Lean kernel and takes 3 to 4 minutes:
+
+```powershell
+lake env leanchecker NetSec.PacketFilter NetSec.Topology NetSec.Iptables NetSec.Examples.HomeConfig NetSec.Examples.Home
+```
+
+The second one exports the theorems and hands them to `nanoda`, a separate implementation of the type checker. The command goes through `cmd /c` because the `>` of Windows PowerShell 5.1 writes UTF-16, which `nanoda` cannot read:
+
+```powershell
+cmd /c "lake env leanexport NetSec -- NetSec.Home.guest_lan_isolated NetSec.Home.wan_router_isolated NetSec.Home.port_forward_reaches NetSec.Home.guest_reaches_internet NetSec.Home.dns_open_to_wan NetSec.homeNet_guest_isolated NetSec.Net.reachK_complete NetSec.lower_sound > netsec.export"
+```
+
+Write `nanoda.json` as below, then run `nanoda_bin.exe nanoda.json` from the toolchain's `bin` folder:
+
+```json
+{
+  "export_file_path": "netsec.export",
+  "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
+  "unpermitted_axiom_hard_error": false,
+  "nat_extension": true,
+  "string_extension": true,
+  "print_success_message": true
+}
+```
+
+Setting `unpermitted_axiom_hard_error` to `false` means that other axioms in the export file (such as Lean's built-in `sorryAx`) are skipped at first; the check still fails if a theorem actually uses one. To see which axioms a theorem uses, add `"pp_declars": ["NetSec.Home.guest_lan_isolated"]` and `"pp_to_stdout": true`, and `nanoda` prints the theorem together with the axioms it depends on.
+
+## 3. How the pieces fit
+
+```
+iptables-save rules file
+   │  Iptables.lean (the reader, outside the trusted base)
+   ▼
+generated Lean file (HomeConfig.lean, reviewed against the rules)
+   │
+   ▼
+packet filter semantics PacketFilter.lean ──► network semantics Topology.lean
+   │                                              │
+   └──────────────► theorems Examples/Home.lean
+                         │
+                         ▼
+                 Lean kernel (rechecked with leanchecker and nanoda)
+```
+
+| File | Contents |
+|---|---|
+| `NetSec/PacketFilter.lean` | Packets, the interfaces of a hop, match conditions, three-valued semantics, upper and lower approximations, DNAT |
+| `NetSec/Topology.lean` | Network structure, transition semantics, the definition of isolation and the ways to prove it, executable search |
+| `NetSec/Iptables.lean` | The `iptables-save` reader and the Lean source printer |
+| `scripts/GenConfig.lean` | Command-line entry point |
+| `scripts/TestIptables.lean` | Regression check for the reader: every problem fixed in section 9.2, plus how interfaces are read |
+| `examples/home.rules` | Example configuration |
+| `NetSec/Examples/HomeConfig.lean` | The model generated from the example configuration; do not edit it by hand |
+| `NetSec/Examples/Home.lean` | The example network and its theorems |
+
+## 4. Layer 1: packet filter semantics (`PacketFilter.lean`)
+
+### 4.1 Packets and interfaces
+
+A packet has only five fields: source address, destination address, protocol, destination port and connection state (`ct`).
+
+**Why so few:** every extra field multiplies the cases that a proof has to handle. A field is added only when a property needs it.
+
+**Why the connection state is a packet field:** the real state lives in the kernel's connection table, not in the packet. Following Diekmann et al., the model treats it as a field. A theorem then talks about whether a new connection (`ct = .new`) can be opened, which is exactly what isolation cares about. The price is that the connection table itself is not modelled.
+
+**Interfaces are not a packet field.** Besides the packet, a rule also sees the interfaces of the current hop, `Ifaces`: the interface that the packet came in on (`iif`, for `-i`) and the one that it leaves on (`oif`, for `-o`). A missing interface is `none`; the INPUT chain, for example, has no output interface. **Reason:** the same packet crosses different interfaces at different hops, so an interface belongs to the hop, not to the packet.
+
+### 4.2 Match conditions and `opaque`
+
+Match conditions (`Match`) come in two kinds:
+
+- **Understood by the model:** address prefixes, protocol, port ranges, connection state, input and output interfaces (`iif`, `oif`), and their `not`, `and` and `or`.
+- **Not understood:** always written as `opaque i`, for example `-m limit` or an interface prefix such as `eth+`.
+
+**Why `opaque` is needed:** iptables has hundreds of match modules, and modelling them all is not realistic. Marking a condition as "unknown" is far safer than pretending to understand it or dropping it (see 4.4).
+
+### 4.3 Three semantics
+
+| Semantics | How `opaque` is handled | Use |
+|---|---|---|
+| `Match.eval` / `eval` | An oracle (any function) decides it | The real behaviour; the oracle is the part of the world that the model does not know |
+| `Match.eval3` | Always `unknown` | Three-valued logic, with CSLib's `Kleene.Value` |
+| `evalApprox .upper` / `.lower` | `unknown` is resolved in one direction | The upper approximation proves isolation; the lower one proves availability |
+
+When a rule's condition is unknown, the approximations treat it like this:
+
+| | Unknown ACCEPT rule | Unknown DROP rule |
+|---|---|---|
+| Upper (`upper`) | Treated as accepting | Treated as not matching; evaluation continues |
+| Lower (`lower`) | Treated as not matching; evaluation continues | Treated as dropping |
+
+So the upper approximation accepts the most packets, the lower one accepts the fewest, and the real result lies between them. An interface condition with an exact name (such as `-i wan0`) is compared directly in all three semantics, so it never becomes `unknown`; only prefixes such as `eth+` are `opaque`.
+
+### 4.4 Theorems of this layer
+
+- `Match.eval3_infoLE`: when the three-valued semantics gives a definite answer (true or false), every oracle gives the same answer.
+- `upper_sound`: every packet that the real firewall accepts is also accepted by the upper approximation. So "the upper approximation drops it" implies "the real firewall drops it".
+- `lower_sound`: every packet that the lower approximation accepts is accepted by the real firewall, whatever the oracle is.
+
+These two theorems also show why an extra `opaque` condition is always safe: it can only widen the upper approximation and narrow the lower one. The conclusions become more conservative, never wrong.
+
+### 4.5 DNAT (port forwarding)
+
+- `dnatEval`: the real semantics; the first matching rule rewrites the destination address and port.
+- `dnatUpper`: the upper semantics; it returns a list of possible results. When a condition is unknown, the list keeps both the rewritten and the original packet.
+- `dnat_upper_sound`: the real result is always in the upper list.
+- `mem_dnatUpper_fields`: DNAT changes only the destination address and port, so the source, protocol and connection state stay the same. Many proofs use this to step over DNAT.
+
+**Why a list:** when a condition is unknown, the model cannot decide whether the rewrite happens. Keeping both outcomes in a list means that the upper approximation still covers the real behaviour.
+
+### 4.6 A guard on `ipv4`
+
+`ipv4 a b c d` uses `decide` to check that all four numbers are below 256 where the address is written. Without that check, `BitVec.ofNat` would silently turn `1.2.3.300` into `1.2.4.44`, and the theorem would be about a different address.
+
+## 5. Layer 2: network reachability and isolation (`Topology.lean`)
+
+### 5.1 The network model
+
+A `Net n` has `n` locations. Each location has:
+
+- `link`: the locations it can reach directly.
+- `filter` and `policy`: the rule chain that a packet passes when it enters the location.
+- `dnat`: the DNAT table applied when a packet enters the location.
+
+In addition, `ifaces a c` records the interfaces that a hop from `a` to `c` crosses. The field has no default, so forgetting it is a compile error. A default of "no interfaces" would decide every `-i` and `-o` condition wrongly, and isolation theorems would claim too much.
+
+A packet hops from `a` to `c` when there is a link and `c`'s filter accepts it under the interfaces `ifaces a c`; then `c`'s DNAT table is applied. DNAT sees only the input interface, because in PREROUTING Linux has not chosen an output interface yet.
+
+**Order of filtering and DNAT:** at one location the model filters first and applies DNAT second, the reverse of Linux, which applies DNAT in PREROUTING before FORWARD or INPUT. So DNAT belongs only on locations whose filter accepts everything, as locations 6, 7 and 8 of the home example do.
+
+**Routing is not modelled.** A packet may take any link that the filters allow. This only adds paths, so isolation proofs stay sound; a path that the search finds, however, may not exist in the real network. "Only adds paths" is relative to the links that `link` gives. How those links are drawn is an assumption about the topology, such as the split of sending and receiving locations in section 7.
+
+### 5.2 Written as a CSLib `LTS`
+
+`Net.lts` turns the network into a CSLib transition system whose states are (location, packet) pairs. This lets the proofs use CSLib's `CanReach` (reachability) and `TrInv` / `mtrInv_of_trInv` (transition invariants) directly.
+
+A `Semantics` decides two things: whether the hop from `a` to `c` accepts a packet, and what the packet may be rewritten to. The decision depends on the hop, not only on the location, because the interfaces depend on where the packet comes from. The same network can therefore be read in three ways:
+
+| Reading | Meaning |
+|---|---|
+| `net.lts (net.concrete oracle)` | One oracle for the whole run |
+| `net.lts net.upper` | The upper approximation; no oracle needed |
+| `net.real` | **Each hop may use a different oracle.** The main theorems are about this one |
+
+**Why `net.real` is needed:** in the real world, the same condition can be true at one hop and false at the next. `-m limit`, `-m time` and `-m recent` change with time and traffic. A semantics with one oracle for the whole run cannot express that, so the theorems are stated about `net.real`. Interfaces no longer need the oracle, because `ifaces` decides them hop by hop.
+
+### 5.3 What isolation means
+
+```lean
+def Isolated (lts) (pre post : Packet → Prop) (src dst : Fin n) : Prop :=
+  ∀ p q, pre p → post q → ¬ lts.CanReach (src, p) (dst, q)
+```
+
+In words: a packet that starts at `src` and satisfies `pre` never arrives at `dst` in a form that satisfies `post`.
+
+**Why `post` is there:** routing is not modelled, so in the model a packet may go to places that it would never go to in the real network. `post` limits the theorem to the packets you care about, for example "packets that arrive addressed to a host in the main LAN". When only arrival matters, `post` is `fun _ => True`. The home example separates sending and receiving locations (section 7), so both of its isolation theorems use `fun _ => True`.
+
+### 5.4 Ways to prove isolation
+
+**`isolated_of_upper`:** isolation proved on the upper approximation also holds in the real network (`net.real`), because every step of the upper approximation covers every step of any oracle.
+
+**`isolated_of_invariant`:** the main tool. You supply an invariant over a location and a packet, `inv c p`, meaning "packet `p` may be at location `c`", and prove three things:
+
+1. It holds at the start: every packet that satisfies `pre` satisfies `inv` at `src`.
+2. It survives every hop: if `inv a p` holds, a link from `a` to `c` exists, the hop accepts `p` and `q` is a possible rewrite, then `inv c q` holds.
+3. A packet that satisfies `inv` at `dst` does not satisfy `post`.
+
+In practice, `inv` usually says "the location is inside some region, and the packet has some properties that DNAT does not change". A `decide` checks that the region is closed under the links. Only the hop that leaves the region needs a proof that the filter drops the packet.
+
+**Why the invariant looks at the location:** once interfaces are modelled, the same packet meets different rules at different locations. An invariant over packets alone cannot say "the packet is still on the guest side".
+
+**Why an invariant instead of exhaustive search:** searching all packets needs `bv_decide`, which adds trust in Lean's compiler (the axiom `Lean.ofReduceBool`). An invariant proof uses only the three standard axioms, so less has to be trusted.
+
+`isolated_of_guard` is a special case: there is no rewriting, and every hop into `dst` drops the packets that satisfy `pre`.
+
+### 5.5 Executable search with `reachK`
+
+`reachK` computes, for a concrete packet, whether a location can be reached within `k` hops. `decide` can evaluate it.
+
+- `reachK_sound`: every path it finds is real.
+- `reachK_complete`: without rewriting, `n` hops find every path. The proof counts locations: the set of locations that can reach the target grows with every extra hop until it stops growing for good, and it has at most `n` elements, so `n` hops are enough.
+- With DNAT, completeness is not proved yet, so isolation with DNAT is always proved with an invariant.
+
+## 6. Layer 3: reading `iptables-save` (`Iptables.lean`)
+
+### 6.1 Why the reader is outside the trusted base
+
+The reader itself is not proved correct. Its output is readable Lean source, and the theorems depend only on that output. What you have to trust is therefore not the reader but the claim that the output matches the original rules, and that can be checked by hand. Every generated rule is preceded by its source line number and text. `l.25 > l.30` means "line 25 jumps to a user chain, and line 30 decides".
+
+### 6.2 The one safety rule
+
+> Never make a rule match more definitely than iptables does.
+
+The reader follows this rule in two ways:
+
+- **Turned into `opaque` (safe):** conditions it does not understand, such as interface prefixes like `eth+`, `-f`, `--sport`, other module options, and options used with the wrong module (for example `-m state --dport`). Section 4.4 explains why this is safe.
+- **Refused with a line number (no guessing):** `-g`, unknown targets, unknown single-dash options, the old `--dport ! 22` negation syntax, DNAT ranges, unbalanced quotes, a table that appears twice, rules outside a table block, and interface names with special characters.
+
+### 6.3 What is supported
+
+- The INPUT and FORWARD chains of the `filter` table, and the PREROUTING chain of the `nat` table.
+- User chains are inlined. A `RETURN` becomes a guard `¬m` on the rules after it; an ACCEPT in the `nat` table does the same, because it means "no more DNAT".
+- Conditions: `-s`, `-d`, `-p` (`-p 0` and `-p all` mean every protocol), `-i`, `-o` (`-i +` means any interface), `--dport`, `multiport --dports`, `conntrack --ctstate` and `state --state`.
+- Targets: ACCEPT, DROP, REJECT (treated as dropping), RETURN, user chains and DNAT. Targets that only log or mark packets, such as LOG and MARK, are skipped.
+- Other built-in chains and tables (for example MASQUERADE in `nat POSTROUTING`) are not modelled; the generated file lists how many rules were skipped.
+
+### 6.4 A fresh `opaque` number for every occurrence
+
+When the same text appears twice (for example, two rules that both use `-m statistic --probability 0.5`), each occurrence gets its own number. **Reason:** such conditions are decided separately at each rule. Sharing one number would assume that both are always true or false together, and real systems do not work that way.
+
+### 6.5 No code injection
+
+The text of the rules and of the `opaque` conditions appears only in `--` line comments. The code itself is built only from numbers, fixed constructors and interface names. Interface names may contain only letters, digits and `._-`, and `String.quote` wraps them in string literals, so a hostile rules file cannot insert Lean code into the generated file.
+
+## 7. Example: a home router (`Examples/Home.lean`)
+
+Each network is split into a sending and a receiving location. The router has one location per interface, plus one for the router itself:
+
+```
+ 0 internet (sends)  ──► 6 router, arrived on wan0   ──┬──► 1 internet (receives)
+ 2 guests (send)     ──► 7 router, arrived on guest0 ──┼──► 3 guests (receive)
+ 4 main LAN (sends)  ──► 8 router, arrived on lan0   ──┼──► 5 main LAN (receives)
+                                                       └──► 9 the router's own services
+```
+
+Each of 6, 7 and 8 links to 1, 3, 5 and 9. The chains that each hop passes:
+
+- 0 → 6, 2 → 7, 4 → 8: `nat PREROUTING` (DNAT), which sees the input interface.
+- 6, 7, 8 → 1, 3, 5: the FORWARD chain, which sees both interfaces.
+- 6, 7, 8 → 9: the INPUT chain, which sees only the input interface.
+
+The configuration is in `examples/home.rules`. The guest rules read `! -i guest0 -j RETURN`, `-o wan0 -j ACCEPT`, `-j DROP`: a packet that comes in on guest0 may only leave on wan0.
+
+| Theorem | Meaning |
+|---|---|
+| `guest_lan_isolated` | A new connection (`ct = .new`) that a guest opens never reaches the main LAN (location 5). This holds whatever addresses the guest writes into the packet, including a forged main-LAN source address, and including a connection to the router's public address that DNAT forwards to the NAS. A guest who goes through a relay host on the internet reaches NAS:443 like any internet host; that falls under the dead-end assumption below. |
+| `wan_router_isolated` | A new TCP connection from the internet never reaches the router's own services (SSH, the admin page), whatever source address it claims. |
+| `port_forward_reaches` | The port forward works: an HTTPS connection from the internet to the router's public address reaches the main LAN, where the NAS is. |
+| `guest_reaches_internet` | Guests can use the internet. |
+| `dns_open_to_wan` | **Finding:** the router always accepts DNS queries from the internet. It is an open resolver, which can be abused for amplification attacks. Fix: add `-i lan0` to line 21, and add a second rule with `-i guest0` if guests need DNS too. |
+
+`guest_region` and `wan_region` use `decide` to check that the regions are closed under the links. A guest packet can leave the region `[2, 7, 1, 3, 9]` only through hop 7 → 5, and an internet packet can leave the region `[0, 6, 1, 3, 5]` only through hop 6 → 9. The two isolation theorems then only need to show that this one hop drops the packet.
+
+**Checks that the theorems are not vacuous:**
+
+- An `example` confirms that the links 2 → 7 → 5 and 0 → 6 → 9 exist, so the filter rules, not the topology, keep the packets out.
+- `guest_reaches_internet` and `port_forward_reaches` confirm that packets from the starting locations do get somewhere.
+- `leakyNet` is the same router with one common mistake added, `-I FORWARD -o lan0 -j ACCEPT`. In that network a guest packet does reach the NAS, so the model tells the two configurations apart.
+
+**Assumption of the example: receiving locations are dead ends.** A host or network that receives a packet does not re-send it unchanged. Whatever it sends afterwards (a reply, a relayed copy) is a new packet that starts again at 0, 2 or 4 and needs its own theorem.
+
+This assumption removes paths. If the internet's two locations were merged, a guest packet could go 2 → 7 → 1 → 6 and through DNAT to 5. If the main LAN's two locations were merged, an internet packet could go 0 → 6 → 5 → 8 → 9 and be accepted by LAN_SERVICES. In the real network, both paths need a host in the middle that forwards the packet on purpose.
+
+## 8. What you have to trust
+
+A proved theorem means that its conclusion is reliable as long as all of the following are reliable:
+
+1. **The Lean kernel.** Two independent implementations recheck it (section 9).
+2. **The three standard axioms:** `propext`, `Classical.choice` and `Quot.sound`. `#print axioms` confirms that no other axiom is used, `Lean.ofReduceBool` included.
+3. **The theorem statement says what you mean.** Look closely at `pre`, `post` and the start and end locations.
+4. **The generated model matches the original rules.** This needs a manual comparison (section 6.1).
+5. **The topology matches the real wiring.** `link` and `ifaces` in `net` are written by hand; check that each location sits behind the right interface, and accept the dead-end assumption of section 7.
+6. **The gap between the model and the real iptables is acceptable.** Section 10 lists the known gaps.
+
+## 9. Review record (2026-11-24, 2026-12-06)
+
+The first review went through Lean-level loopholes, the theorem statements and the reader one by one. After interface modelling (milestone 2.6 in `PLAN.md`) was finished, a reviewer that had not seen the development reviewed it independently. Its findings were fixed (the last four rows of the table in 9.2), and every check below was run again.
+
+### 9.1 Lean level: checked, no problems
+
+- The project contains no `sorry`, `admit`, custom `axiom`, `native_decide`, `implemented_by`, `extern`, `unsafe`, `partial`, `set_option`, or custom `macro`, `notation` or `instance`.
+- `#print axioms` shows only the three standard axioms for every theorem; `canReach_of_tr` uses no axiom at all.
+- `lake env leanchecker` replays every NetSec declaration in the Lean kernel.
+- `leanexport` exports the main theorems with all their dependencies, and `nanoda`, an independent type checker written in Rust that shares no code with the Lean kernel, accepts all 4708 declarations.
+- Every `==` used in a match is a lawful equality test (`LawfulBEq`). Interface names are compared with `decide`, which the kernel evaluates directly.
+- Five deliberate breakages were each caught and then undone, after which everything passed again: `-o` reading the input interface, the guest rule allowing `lan0` instead of `wan0`, the reader swapping `-i` and `-o`, the upper approximation ignoring interfaces, and DNAT seeing the output interface. The first two make `Home.lean` fail to compile, the third fails the reader check, and the last two break the proof of `isolated_of_upper`.
+
+### 9.2 Problems found and fixed
+
+| Area | Problem | Effect | Fix |
+|---|---|---|---|
+| Lean | `autoImplicit` was on by default, so a misspelled name in a theorem silently became a universally quantified variable | A theorem could state something else | Turned off `autoImplicit` and `relaxedAutoImplicit` |
+| Lean | `BitVec.ofNat` silently wraps, so `ipv4 1 2 3 300` became `1.2.4.44` | A typo in a hand-written address went unnoticed | `ipv4` takes an argument that `decide` checks automatically |
+| Lean | `String.toNat?` accepts underscores, so `"1_0"` became 10 | The reader accepted malformed addresses | Replaced by `nat?`, which accepts digits only |
+| Semantics | One oracle was used for the whole run | Conditions that differ per hop, such as time and rate limits, could not be expressed, so the theorems were weaker than claimed | Added `Net.real`, where each hop may use a different oracle |
+| Semantics | Identical `opaque` text shared one number | Random or rate-limit conditions at two rules were forced to agree | A fresh number for every occurrence |
+| Semantics | `Isolated` had no `post`, and the guest theorem covered only packets addressed to a private host from the start | It missed the path "connect to the public address, get forwarded in by DNAT" | Added `post` to `Isolated`; the guest theorem now covers every destination address |
+| Semantics | Interface conditions were `opaque`, so `-i lo -j ACCEPT` made the upper approximation of INPUT accept every packet | Rules had to match on addresses instead, so the theorems assumed unforged source addresses | Interface modelling (2.6): every hop carries its interfaces, and `-i` and `-o` are decided hop by hop |
+| Reader | Old-style negation `--dport ! 22` was read as `--dport 22` | The rule meant the opposite | Refused; `!` must come before the option |
+| Reader | An escaped quote `\"` in a comment confused the tokenizer and swallowed `-j ACCEPT` into the comment | The whole rule disappeared | The tokenizer handles escapes and refuses unbalanced quotes |
+| Reader | `-p 0` was read as "protocol 0" | It actually means "every protocol", so the rule was too narrow | Treated as every protocol |
+| Reader | A reversed port range `2000:1000` became an empty range | The rule never matched | Refused |
+| Reader | A table that appeared twice had its rules merged | `iptables-restore` lets the later block replace the earlier one, but the model used both | Refused |
+| Reader | `--dport`, `--state` and `--comment` ignored the module they belong to | Same-named options of other modules were misread | Read only inside the right module; elsewhere they become `opaque` |
+| Reader | Several `--to-destination` options, `! -j` and rules outside a table were silently accepted | Parts of rules were ignored | All refused |
+| Script | `GenConfig` did not complain about a wrong number of arguments | It looked as if a file had been written when none was | Prints usage and returns an error code |
+| Semantics | `ifaces` defaulted to "no interfaces" | A network that forgot to set it would decide `-i x -j ACCEPT` as never matching, so isolation theorems would claim too much | Removed the default; it must be written out |
+| Semantics | DNAT saw the output interface | A `-o` condition in PREROUTING could be decided as matching, so the model could miss the real rewrite | DNAT sees only the input interface |
+| Docs | The send/receive split was described only as "a packet sent out does not come back", and `guest_lan_isolated` claimed to cover port forwarding without mentioning relay hosts | Readers would underestimate the assumption | Restated as "receiving locations are dead ends", with the paths it excludes |
+| Docs | Interface conditions were said to "never become unknown" | This contradicted `eth+` being `opaque` | Now says "an interface condition with an exact name" |
+
+Each reader problem was first reproduced with a small file and then rerun after the fix, to confirm that the reader now either translates the input correctly or refuses it. These cases, together with six ways of writing interfaces (a plain name, `-i +`, `eth+`, `! -i +`, `! -i eth+`, and a name containing a quote), are collected in `scripts/TestIptables.lean`; all 20 currently pass.
+
+## 10. Known limitations
+
+- **Routing:** not modelled; relative to the given links it only adds paths (section 5.1). The home example uses separate sending and receiving locations in place of a routing table, at the cost of assuming that receiving locations are dead ends (section 7).
+- **DNAT after filtering:** at one location the model filters before DNAT, the reverse of Linux, so DNAT belongs only on locations whose filter accepts everything (section 5.1).
+- **Interface prefixes such as `eth+`:** still `opaque`. Diekmann's interface algebra would decide them exactly.
+- **SNAT, MASQUERADE, `mangle`, `raw`:** not modelled. A DROP in the `mangle` table would make availability (lower approximation) results too optimistic.
+- **Connection tracking:** the connection table itself is not modelled. DNAT is applied to every packet afresh and the reply direction is not modelled; this only matters for packets that are not NEW.
+- **Forged source addresses:** the home example's theorems tell sources apart by interface and do not depend on source addresses. If the rules themselves match sources with `-s`, however, a theorem about them is only meaningful when sources are not forged.
+- **Completeness of `reachK`:** not proved yet when DNAT is present.
+- **IPv4 only.**
+- **Literals such as `443#16` silently wrap when out of range.** Files generated by the reader never do this; take care when writing them by hand.
+- **The reader has not yet been tested on real rule sets**, such as Diekmann's published `net-network` collection.
+
+## 11. How to add a theorem
+
+1. Write down `pre` (what the starting packets satisfy) and `post` (what you do not want to see on arrival).
+2. Mark out the region that the packets can reach, and pick the packet properties that DNAT does not change (source, protocol, connection state). `inv c p` is then "`c` is in the region and `p` has these properties".
+3. Write a region lemma such as `guest_region`: one step along a link from inside the region either stays inside or is the one exit hop. Prove it with `revert a c; decide`.
+4. Put it together with `net.isolated_of_upper (net.isolated_of_invariant _ inv ...)`. The remaining goals are:
+   - The packet properties are preserved: usually `mem_dnatUpper_fields`.
+   - The exit hop drops the packet: usually `simp [Net.upper, net, router, side, <chain>, evalApprox, Match.eval3, <hypotheses>]`.
+5. Check that the theorem is not vacuous: add an `example` showing that links from start to end exist, and use `reachK_sound` to show that packets from the start do get somewhere.
+6. Run `#print axioms` and confirm that only the three standard axioms appear.
