@@ -25,6 +25,7 @@ It builds on [CSLib](https://github.com/leanprover/cslib) and uses its labelled 
 **It can:**
 
 - **Prove isolation.** For example: a new connection that a guest opens never reaches the main LAN, whatever addresses the guest writes into the packet. The result covers every packet, not only the ones that were tested.
+- **Prove the scope of a permission.** For example: in the main LAN, a new connection that a VPN user opens reaches only the NAS's web interface and file share, not other hosts and not the router's admin page.
 - **Prove availability.** For example: the router always accepts a DNS query from the internet. This is how the example configuration turned out to run an open DNS resolver.
 - **Understand network interfaces.** Conditions such as `-i wan0` and `-o lan0` are decided by the interfaces that the packet actually crosses. A theorem can therefore tell guests from the internet by interface, without trusting the source address in the packet.
 - **Tolerate conditions it does not understand.** When a rule uses a condition that the model does not know (rate limits, ipsets, interface wildcards such as `eth+`), the proofs still hold; the conclusions only become more conservative.
@@ -38,7 +39,8 @@ It builds on [CSLib](https://github.com/leanprover/cslib) and uses its labelled 
 ## 2. Quick start
 
 ```powershell
-cd "E:\Claude Code\~CS_Lean\netsec"
+git clone https://github.com/royfu1231/netsec-lean
+cd netsec-lean
 lake exe cache get      # first time only: download the Mathlib build cache
 lake build              # build and check every proof
 ```
@@ -57,6 +59,12 @@ After changing the reader, run its regression check:
 lake env lean --run scripts/TestIptables.lean
 ```
 
+Test the reader on real rule sets (download the data first; see section 6.6):
+
+```powershell
+lake env lean --run scripts/CheckRules.lean <rules>...
+```
+
 List the axioms that a theorem uses:
 
 ```powershell
@@ -72,7 +80,7 @@ lake env leanchecker NetSec.PacketFilter NetSec.Topology NetSec.Iptables NetSec.
 The second one exports the theorems and hands them to `nanoda`, a separate implementation of the type checker. The command goes through `cmd /c` because the `>` of Windows PowerShell 5.1 writes UTF-16, which `nanoda` cannot read:
 
 ```powershell
-cmd /c "lake env leanexport NetSec -- NetSec.Home.guest_lan_isolated NetSec.Home.wan_router_isolated NetSec.Home.port_forward_reaches NetSec.Home.guest_reaches_internet NetSec.Home.dns_open_to_wan NetSec.homeNet_guest_isolated NetSec.Net.reachK_complete NetSec.lower_sound > netsec.export"
+cmd /c "lake env leanexport NetSec -- NetSec.Home.guest_lan_isolated NetSec.Home.wan_router_isolated NetSec.Home.port_forward_reaches NetSec.Home.guest_reaches_internet NetSec.Home.dns_open_to_wan NetSec.Home.vpn_lan_least_privilege NetSec.Home.vpn_router_isolated NetSec.Home.vpn_guest_isolated NetSec.Home.vpn_clients_isolated NetSec.Home.vpn_reaches_nas NetSec.Home.vpn_reaches_dns NetSec.homeNet_guest_isolated NetSec.Net.reachK_complete NetSec.lower_sound > netsec.export"
 ```
 
 Write `nanoda.json` as below, then run `nanoda_bin.exe nanoda.json` from the toolchain's `bin` folder:
@@ -191,7 +199,7 @@ In addition, `ifaces a c` records the interfaces that a hop from `a` to `c` cros
 
 A packet hops from `a` to `c` when there is a link and `c`'s filter accepts it under the interfaces `ifaces a c`; then `c`'s DNAT table is applied. DNAT sees only the input interface, because in PREROUTING Linux has not chosen an output interface yet.
 
-**Order of filtering and DNAT:** at one location the model filters first and applies DNAT second, the reverse of Linux, which applies DNAT in PREROUTING before FORWARD or INPUT. So DNAT belongs only on locations whose filter accepts everything, as locations 6, 7 and 8 of the home example do.
+**Order of filtering and DNAT:** at one location the model filters first and applies DNAT second, the reverse of Linux, which applies DNAT in PREROUTING before FORWARD or INPUT. So DNAT belongs only on locations whose filter accepts everything, as locations 6, 7, 8 and 12 of the home example do.
 
 **Routing is not modelled.** A packet may take any link that the filters allow. This only adds paths, so isolation proofs stay sound; a path that the search finds, however, may not exist in the real network. "Only adds paths" is relative to the links that `link` gives. How those links are drawn is an assumption about the topology, such as the split of sending and receiving locations in section 7.
 
@@ -259,13 +267,15 @@ The reader itself is not proved correct. Its output is readable Lean source, and
 The reader follows this rule in two ways:
 
 - **Turned into `opaque` (safe):** conditions it does not understand, such as interface prefixes like `eth+`, `-f`, `--sport`, other module options, and options used with the wrong module (for example `-m state --dport`). Section 4.4 explains why this is safe.
-- **Refused with a line number (no guessing):** `-g`, unknown targets, unknown single-dash options, the old `--dport ! 22` negation syntax, DNAT ranges, unbalanced quotes, a table that appears twice, rules outside a table block, and interface names with special characters.
+- **Refused with a line number (no guessing):** unknown targets, unknown single-dash options, the old `--dport ! 22` negation syntax, DNAT ranges, non-contiguous netmasks (such as `/255.0.255.0`), unbalanced quotes, a table that appears twice, rules outside a table block, and interface names with special characters.
 
 ### 6.3 What is supported
 
 - The INPUT and FORWARD chains of the `filter` table, and the PREROUTING chain of the `nat` table.
 - User chains are inlined. A `RETURN` becomes a guard `¬m` on the rules after it; an ACCEPT in the `nat` table does the same, because it means "no more DNAT".
-- Conditions: `-s`, `-d`, `-p` (`-p 0` and `-p all` mean every protocol), `-i`, `-o` (`-i +` means any interface), `--dport`, `multiport --dports`, `conntrack --ctstate` and `state --state`.
+- Both `-j` and `-g` (goto) are inlined. They differ in what happens when the called chain ends or hits `RETURN`: after `-j` the packet continues with the next rule of the calling chain; after `-g` it goes back one level further, so the rest of the calling chain never sees it. The model expresses this with a guard `¬m`.
+- Conditions: `-s`, `-d` (both `/24` and the older `/255.255.255.0` form), `-p` (`-p 0` and `-p all` mean every protocol), `-i`, `-o` (`-i +` means any interface), `--dport`, `multiport --dports`, `conntrack --ctstate` and `state --state`.
+- A reversed port range such as `60000:29` becomes an empty range: like the Linux kernel, it matches no port.
 - Targets: ACCEPT, DROP, REJECT (treated as dropping), RETURN, user chains and DNAT. Targets that only log or mark packets, such as LOG and MARK, are skipped.
 - Other built-in chains and tables (for example MASQUERADE in `nat POSTROUTING`) are not modelled; the generated file lists how many rules were skipped.
 
@@ -277,6 +287,40 @@ When the same text appears twice (for example, two rules that both use `-m stati
 
 The text of the rules and of the `opaque` conditions appears only in `--` line comments. The code itself is built only from numbers, fixed constructors and interface names. Interface names may contain only letters, digits and `._-`, and `String.quote` wraps them in string literals, so a hostile rules file cannot insert Lean code into the generated file.
 
+### 6.6 Testing on real rule sets (milestone 1.5)
+
+The data is Diekmann's published [`net-network`](https://github.com/diekmann/net-network) collection at commit `0fb55c5`: 63 IPv4 `iptables-save` files. 55 of them come from home routers, servers and company firewalls; the other 8 are rule sets of one department at the Technical University of Munich (TUM), taken on different dates, with about 4,400 to 5,200 rules each. The files are licensed under CC BY-NC-SA 3.0 or the GPL, which is not compatible with this project's Apache 2.0 licence, so they are not in this repository and have to be downloaded separately.
+
+| Item | Result |
+|---|---|
+| Read | 59 of 63 |
+| Not read | 4, none of them clean `iptables-save` output. Three contain copy-and-paste leftovers: prose, a shell prompt, a line broken by the terminal, and `ip addr` output appended at the end. One has its addresses replaced by the anonymisation placeholder `<private_ip>`. The reader reports each at the offending line |
+| Rules after inlining user chains | INPUT 1,745, FORWARD 40,520, DNAT 28 |
+| Largest file | 445 KB, 5,230 FORWARD rules, read in 0.41 s |
+
+Before the fixes only 55 files were read. The test found four gaps in the reader. All are fixed and have cases in `scripts/TestIptables.lean`:
+
+- **`-g` (goto):** used to be refused; 2 files use it. It is now inlined with the iptables semantics (section 6.3).
+- **Old-style netmasks such as `/255.255.255.0`:** used to be refused; now read as `/24`. Non-contiguous masks are still refused.
+- **Reversed port ranges such as `60000:29`:** used to be refused. The Linux kernel checks `min ≤ port ≤ max` (`port_match` in `net/netfilter/xt_tcpudp.c`, and the same in `xt_multiport.c`), so a reversed range matches no port, and it is now read as an empty range. The TUM rule set of 2015-05-13 has one such rule; the version two days later no longer does, so it looks like a typo.
+- **Protocol names `igmp` and `ipv6`:** used to be unknown and became `opaque`; now read as protocols 2 and 41.
+
+31,461 conditions became `opaque`. The most common:
+
+| Condition | Count | What modelling it would take |
+|---|---|---|
+| `-m tcp --tcp-flags` | 15,430 | TCP flags in the packet |
+| `-m mac --mac-source` | 13,372 | The source MAC address in the packet |
+| `-m limit --limit` | 892 | Nothing: a rate limit can differ at every hop, so `opaque` is the right reading |
+| `-m addrtype` | 527 | A table of local addresses for every location |
+| `--sport` (tcp, udp) | 246 | The source port in the packet |
+| `-m icmp --icmp-type` | 213 | The ICMP type in the packet |
+| Interface prefixes `-i eth+`, `-o eth+` | 95 | Diekmann's interface algebra |
+
+This test shows that the reader reads real configurations and that whatever it does not understand is either refused or made `opaque`. It does not check that the meaning it reads is right; that needs the answers of an independent tool to compare against, which is milestone 2.5 in `PLAN.md`.
+
+To rerun it, download the 63 files into any folder and pass their paths to `scripts/CheckRules.lean`.
+
 ## 7. Example: a home router (`Examples/Home.lean`)
 
 Each network is split into a sending and a receiving location. The router has one location per interface, plus one for the router itself:
@@ -285,16 +329,19 @@ Each network is split into a sending and a receiving location. The router has on
  0 internet (sends)  ──► 6 router, arrived on wan0   ──┬──► 1 internet (receives)
  2 guests (send)     ──► 7 router, arrived on guest0 ──┼──► 3 guests (receive)
  4 main LAN (sends)  ──► 8 router, arrived on lan0   ──┼──► 5 main LAN (receives)
+10 VPN users (send)  ──► 12 router, arrived on wg0   ──┼──► 11 VPN users (receive)
                                                        └──► 9 the router's own services
 ```
 
-Each of 6, 7 and 8 links to 1, 3, 5 and 9. The chains that each hop passes:
+Each of 6, 7, 8 and 12 links to 1, 3, 5, 9 and 11. The chains that each hop passes:
 
-- 0 → 6, 2 → 7, 4 → 8: `nat PREROUTING` (DNAT), which sees the input interface.
-- 6, 7, 8 → 1, 3, 5: the FORWARD chain, which sees both interfaces.
-- 6, 7, 8 → 9: the INPUT chain, which sees only the input interface.
+- 0 → 6, 2 → 7, 4 → 8, 10 → 12: `nat PREROUTING` (DNAT), which sees the input interface.
+- 6, 7, 8, 12 → 1, 3, 5, 11: the FORWARD chain, which sees both interfaces.
+- 6, 7, 8, 12 → 9: the INPUT chain, which sees only the input interface.
 
 The configuration is in `examples/home.rules`. The guest rules read `! -i guest0 -j RETURN`, `-o wan0 -j ACCEPT`, `-j DROP`: a packet that comes in on guest0 may only leave on wan0.
+
+The VPN rules are in the `VPN` chain (lines 37 to 39). A packet that comes in on wg0 may go to the NAS on TCP 443 (web interface) or 445 (file share), or leave on wan0 for the internet; everything else is dropped. WireGuard itself runs on UDP 51820, which reaches the router through wan0 (line 24). The model is IPv4 only; if the tunnel also carries IPv6, `ip6tables` needs the same policy.
 
 | Theorem | Meaning |
 |---|---|
@@ -302,19 +349,36 @@ The configuration is in `examples/home.rules`. The guest rules read `! -i guest0
 | `wan_router_isolated` | A new TCP connection from the internet never reaches the router's own services (SSH, the admin page), whatever source address it claims. |
 | `port_forward_reaches` | The port forward works: an HTTPS connection from the internet to the router's public address reaches the main LAN, where the NAS is. |
 | `guest_reaches_internet` | Guests can use the internet. |
-| `dns_open_to_wan` | **Finding:** the router always accepts DNS queries from the internet. It is an open resolver, which can be abused for amplification attacks. Fix: add `-i lan0` to line 21, and add a second rule with `-i guest0` if guests need DNS too. |
+| `dns_open_to_wan` | **Finding:** the router always accepts DNS queries from the internet. It is an open resolver, which can be abused for amplification attacks. Fix: add `-i lan0` to line 23, and add a second rule with `-i guest0` if guests need DNS too. |
+| `vpn_lan_least_privilege` | **The VPN grants no more than intended:** every new connection that a VPN user opens and that arrives in the main LAN goes to the NAS on TCP 443 or 445. Other hosts in the main LAN and other ports on the NAS are out of reach. This holds whatever addresses the VPN user writes into the packet. |
+| `vpn_router_isolated` | A new TCP connection from a VPN user never reaches the router's own services (SSH, the admin page). DNS queries use UDP and still work (`vpn_reaches_dns`). |
+| `vpn_guest_isolated` | A new connection from a VPN user never reaches the guest LAN. |
+| `vpn_clients_isolated` | The other direction: neither the internet, the guests nor the main LAN can open a new connection to a VPN user. |
+| `vpn_reaches_nas` | The VPN works: a VPN user reaches the NAS's file share. |
 
-`guest_region` and `wan_region` use `decide` to check that the regions are closed under the links. A guest packet can leave the region `[2, 7, 1, 3, 9]` only through hop 7 → 5, and an internet packet can leave the region `[0, 6, 1, 3, 5]` only through hop 6 → 9. The two isolation theorems then only need to show that this one hop drops the packet.
+`guest_region` and `wan_region` use `decide` to check that the regions are closed under the links. A guest packet can leave the region `[2, 7, 1, 3, 9, 11]` only through hop 7 → 5, and an internet packet can leave the region `[0, 6, 1, 3, 5, 11]` only through hop 6 → 9. The two isolation theorems then only need to show that this one hop drops the packet.
+
+The three VPN theorems share one invariant, `vpnInv`. The region of a VPN packet is `[10, 12, 1, 11]`, and it has three exits (`vpn_region`):
+
+- 12 → 3: always dropped.
+- 12 → 5: lets through only the NAS's ports 443 and 445, so the invariant records that a packet at 5 satisfies `nasFiles`.
+- 12 → 9: lets through only packets that are not TCP, so the invariant records that a packet at 9 is not TCP.
+
+All three theorems follow directly from this invariant, and the proof for each hop is written once (`vpn_step`). The other direction, `vpn_clients_isolated`, uses another region, `[0, 2, 4, 6, 7, 8, 1, 3, 5, 9]`, whose exits are the three hops 6, 7, 8 → 11, all of which drop the packet (`to_vpn_region`).
 
 **Checks that the theorems are not vacuous:**
 
 - An `example` confirms that the links 2 → 7 → 5 and 0 → 6 → 9 exist, so the filter rules, not the topology, keep the packets out.
 - `guest_reaches_internet` and `port_forward_reaches` confirm that packets from the starting locations do get somewhere.
 - `leakyNet` is the same router with one common mistake added, `-I FORWARD -o lan0 -j ACCEPT`. In that network a guest packet does reach the NAS, so the model tells the two configurations apart.
+- Another `example` confirms that the links 10 → 12 → 3, 5, 9 and 6, 7, 8 → 11 exist.
+- `vpn_reaches_nas` confirms that a VPN user does reach the NAS, so `vpn_lan_least_privilege` does not hold merely because the VPN reaches nothing; `vpn_reaches_dns` confirms that a VPN user reaches the router's DNS.
+- `leakyVpnNet` is the router with `-I FORWARD -i wg0 -j ACCEPT` inserted at the top of FORWARD, a line that many WireGuard guides put in `PostUp`. In that network a VPN user reaches SSH on another host in the main LAN, so the model tells the two configurations apart.
+- `guideNet` is the router with the two lines that most guides append: `-A FORWARD -i wg0 -j ACCEPT` and `-A FORWARD -o wg0 -j ACCEPT`. The first never takes effect, because the final `-j DROP` of the `VPN` chain already stops every packet that comes in on wg0. The second lets the main LAN reach the VPN users, which breaks `vpn_clients_isolated`. Appending these two lines as the guides say is therefore not harmless.
 
-**Assumption of the example: receiving locations are dead ends.** A host or network that receives a packet does not re-send it unchanged. Whatever it sends afterwards (a reply, a relayed copy) is a new packet that starts again at 0, 2 or 4 and needs its own theorem.
+**Assumption of the example: receiving locations are dead ends.** A host or network that receives a packet does not re-send it unchanged. Whatever it sends afterwards (a reply, a relayed copy) is a new packet that starts again at 0, 2, 4 or 10 and needs its own theorem.
 
-This assumption removes paths. If the internet's two locations were merged, a guest packet could go 2 → 7 → 1 → 6 and through DNAT to 5. If the main LAN's two locations were merged, an internet packet could go 0 → 6 → 5 → 8 → 9 and be accepted by LAN_SERVICES. In the real network, both paths need a host in the middle that forwards the packet on purpose.
+This assumption removes paths. If the internet's two locations were merged, a guest packet could go 2 → 7 → 1 → 6 and through DNAT to 5. If the main LAN's two locations were merged, an internet packet could go 0 → 6 → 5 → 8 → 9 and be accepted by LAN_SERVICES, and a VPN user's packet could go 10 → 12 → 5 → 8 → 9 through the NAS (so `vpn_router_isolated` relies on this assumption too). In the real network, all these paths need a host in the middle that forwards the packet on purpose.
 
 ## 8. What you have to trust
 
@@ -329,16 +393,16 @@ A proved theorem means that its conclusion is reliable as long as all of the fol
 
 ## 9. Review record (2026-11-24, 2026-12-06)
 
-The first review went through Lean-level loopholes, the theorem statements and the reader one by one. After interface modelling (milestone 2.6 in `PLAN.md`) was finished, a reviewer that had not seen the development reviewed it independently. Its findings were fixed (the last four rows of the table in 9.2), and every check below was run again.
+The first review went through Lean-level loopholes, the theorem statements and the reader one by one. After interface modelling (milestone 2.6 in `PLAN.md`) was finished, a reviewer that had not seen the development reviewed it independently. Its findings were fixed (the four rows of the table in 9.2 starting with the one about the `ifaces` default), and every check below was run again. Finally the reader was tested on 63 real rule sets (section 6.6) and reviewed independently once more; the fixes are the last four rows of the table.
 
 ### 9.1 Lean level: checked, no problems
 
 - The project contains no `sorry`, `admit`, custom `axiom`, `native_decide`, `implemented_by`, `extern`, `unsafe`, `partial`, `set_option`, or custom `macro`, `notation` or `instance`.
 - `#print axioms` shows only the three standard axioms for every theorem; `canReach_of_tr` uses no axiom at all.
 - `lake env leanchecker` replays every NetSec declaration in the Lean kernel.
-- `leanexport` exports the main theorems with all their dependencies, and `nanoda`, an independent type checker written in Rust that shares no code with the Lean kernel, accepts all 4708 declarations.
+- `leanexport` exports the main theorems with all their dependencies, and `nanoda`, an independent type checker written in Rust that shares no code with the Lean kernel, accepts all 4820 declarations.
 - Every `==` used in a match is a lawful equality test (`LawfulBEq`). Interface names are compared with `decide`, which the kernel evaluates directly.
-- Five deliberate breakages were each caught and then undone, after which everything passed again: `-o` reading the input interface, the guest rule allowing `lan0` instead of `wan0`, the reader swapping `-i` and `-o`, the upper approximation ignoring interfaces, and DNAT seeing the output interface. The first two make `Home.lean` fail to compile, the third fails the reader check, and the last two break the proof of `isolated_of_upper`.
+- Seven deliberate breakages were each caught and then undone, after which everything passed again: `-o` reading the input interface, the guest rule allowing `lan0` instead of `wan0`, the reader swapping `-i` and `-o`, the upper approximation ignoring interfaces, DNAT seeing the output interface, the VPN rule without the NAS address `-d 192.168.1.10/32`, and FORWARD with `-o wg0 -j ACCEPT` added. The first, second, sixth and seventh make `Home.lean` fail to compile, the third fails the reader check, and the fourth and fifth break the proof of `isolated_of_upper`.
 
 ### 9.2 Problems found and fixed
 
@@ -354,7 +418,7 @@ The first review went through Lean-level loopholes, the theorem statements and t
 | Reader | Old-style negation `--dport ! 22` was read as `--dport 22` | The rule meant the opposite | Refused; `!` must come before the option |
 | Reader | An escaped quote `\"` in a comment confused the tokenizer and swallowed `-j ACCEPT` into the comment | The whole rule disappeared | The tokenizer handles escapes and refuses unbalanced quotes |
 | Reader | `-p 0` was read as "protocol 0" | It actually means "every protocol", so the rule was too narrow | Treated as every protocol |
-| Reader | A reversed port range `2000:1000` became an empty range | The rule never matched | Refused |
+| Reader | A reversed port range `2000:1000` became an empty range | The rule never matched | Refused (the premise later turned out wrong and this was undone; see the fourth row from the end) |
 | Reader | A table that appeared twice had its rules merged | `iptables-restore` lets the later block replace the earlier one, but the model used both | Refused |
 | Reader | `--dport`, `--state` and `--comment` ignored the module they belong to | Same-named options of other modules were misread | Read only inside the right module; elsewhere they become `opaque` |
 | Reader | Several `--to-destination` options, `! -j` and rules outside a table were silently accepted | Parts of rules were ignored | All refused |
@@ -363,8 +427,12 @@ The first review went through Lean-level loopholes, the theorem statements and t
 | Semantics | DNAT saw the output interface | A `-o` condition in PREROUTING could be decided as matching, so the model could miss the real rewrite | DNAT sees only the input interface |
 | Docs | The send/receive split was described only as "a packet sent out does not come back", and `guest_lan_isolated` claimed to cover port forwarding without mentioning relay hosts | Readers would underestimate the assumption | Restated as "receiving locations are dead ends", with the paths it excludes |
 | Docs | Interface conditions were said to "never become unknown" | This contradicted `eth+` being `opaque` | Now says "an interface condition with an exact name" |
+| Reader | Reversed port ranges were refused, although the kernel already treats them as matching nothing | Real files with such a rule could not be read at all | Back to an empty range, as in the kernel (section 6.6) |
+| Reader | `-g` and old-style netmasks were refused; `igmp` and `ipv6` were unknown | Real files could not be read, or conditions became `opaque` | Supported with the iptables semantics (section 6.6) |
+| Reader | A rule with two targets (`-j A -g B`) silently ignored the second one | Part of the rule was ignored | Refused |
+| Docs | The quick start used a local path | Following it elsewhere failed | Now `git clone`, then `cd netsec-lean` |
 
-Each reader problem was first reproduced with a small file and then rerun after the fix, to confirm that the reader now either translates the input correctly or refuses it. These cases, together with six ways of writing interfaces (a plain name, `-i +`, `eth+`, `! -i +`, `! -i eth+`, and a name containing a quote), are collected in `scripts/TestIptables.lean`; all 20 currently pass.
+Each reader problem was first reproduced with a small file and then rerun after the fix, to confirm that the reader now either translates the input correctly or refuses it. These cases, the six ways of writing interfaces (a plain name, `-i +`, `eth+`, `! -i +`, `! -i eth+`, and a name containing a quote) and the gaps found with real rule sets are collected in `scripts/TestIptables.lean`; all 27 currently pass. Removing the `¬m` guard that `-g` adds makes the matching case fail.
 
 ## 10. Known limitations
 
@@ -375,9 +443,11 @@ Each reader problem was first reproduced with a small file and then rerun after 
 - **Connection tracking:** the connection table itself is not modelled. DNAT is applied to every packet afresh and the reply direction is not modelled; this only matters for packets that are not NEW.
 - **Forged source addresses:** the home example's theorems tell sources apart by interface and do not depend on source addresses. If the rules themselves match sources with `-s`, however, a theorem about them is only meaningful when sources are not forged.
 - **Completeness of `reachK`:** not proved yet when DNAT is present.
-- **IPv4 only.**
+- **VPN encryption and keys:** not modelled. The theorems assume that only users with a key can send on wg0; that is WireGuard's job.
+- **IPv4 only.** If the WireGuard tunnel also carries IPv6, `ip6tables` needs the same policy for the VPN theorems to mean anything.
 - **Literals such as `443#16` silently wrap when out of range.** Files generated by the reader never do this; take care when writing them by hand.
-- **The reader has not yet been tested on real rule sets**, such as Diekmann's published `net-network` collection.
+- **The reader has only been checked to read real files:** 59 of 63 real rule sets are read (section 6.6), but the meaning it reads has not yet been compared with an independent tool (milestone 2.5 in `PLAN.md`).
+- **Common conditions that are not modelled:** TCP flags, source MAC addresses, source ports and ICMP types are all `opaque`, and they make up most of the conditions in real rule sets (section 6.6).
 
 ## 11. How to add a theorem
 
@@ -387,5 +457,6 @@ Each reader problem was first reproduced with a small file and then rerun after 
 4. Put it together with `net.isolated_of_upper (net.isolated_of_invariant _ inv ...)`. The remaining goals are:
    - The packet properties are preserved: usually `mem_dnatUpper_fields`.
    - The exit hop drops the packet: usually `simp [Net.upper, net, router, side, <chain>, evalApprox, Match.eval3, <hypotheses>]`.
+   - If the exit hop lets some packets through (such as the VPN's 12 → 5), also put what arriving packets satisfy into `inv` and make `post` its negation, as `vpnInv` does.
 5. Check that the theorem is not vacuous: add an `example` showing that links from start to end exist, and use `reachK_sound` to show that packets from the start do get somewhere.
 6. Run `#print axioms` and confirm that only the three standard axioms appear.

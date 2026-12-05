@@ -25,6 +25,7 @@
 **能做到：**
 
 - **證明隔離。** 例如：訪客發起的新連線，永遠到不了主網段，不管訪客在封包裡填什麼位址。這個結論對所有封包都成立，不只是測過的那幾個。
+- **證明權限範圍。** 例如：VPN 用戶發起的新連線，在主網段只連得到 NAS 的網頁介面和檔案分享，連不到其他主機，也連不到路由器的管理介面。
 - **證明可用性。** 例如：外網送來的 DNS 查詢，路由器一定會收。這次就用這個方法發現範例設定把 DNS 開放給整個網際網路。
 - **看懂網路介面。** `-i wan0`、`-o lan0` 這類條件會依封包實際經過的介面判斷真假，所以定理可以靠介面分辨訪客和外網，不必相信封包上的來源位址。
 - **容許看不懂的條件。** 規則裡有模型不認識的條件（流量限制、ipset、`eth+` 這類介面萬用字元等）時，證明仍然成立，只是結論比較保守。
@@ -38,7 +39,8 @@
 ## 2. 快速開始
 
 ```powershell
-cd "E:\Claude Code\~CS_Lean\netsec"
+git clone https://github.com/royfu1231/netsec-lean
+cd netsec-lean
 lake exe cache get      # 第一次：下載 Mathlib 編譯快取
 lake build              # 編譯並檢查所有證明
 ```
@@ -57,6 +59,12 @@ lake env lean --run scripts/GenConfig.lean examples/home.rules NetSec.HomeConfig
 lake env lean --run scripts/TestIptables.lean
 ```
 
+用真實規則集測讀取器（資料要另外下載，見第 6.6 節）：
+
+```powershell
+lake env lean --run scripts/CheckRules.lean <規則檔>...
+```
+
 檢查定理用到哪些公理：
 
 ```powershell
@@ -72,7 +80,7 @@ lake env leanchecker NetSec.PacketFilter NetSec.Topology NetSec.Iptables NetSec.
 第二個把定理匯出，交給另一套實作 `nanoda`。用 `cmd /c` 轉向輸出，是因為 Windows PowerShell 5.1 的 `>` 會寫成 UTF-16，`nanoda` 讀不了：
 
 ```powershell
-cmd /c "lake env leanexport NetSec -- NetSec.Home.guest_lan_isolated NetSec.Home.wan_router_isolated NetSec.Home.port_forward_reaches NetSec.Home.guest_reaches_internet NetSec.Home.dns_open_to_wan NetSec.homeNet_guest_isolated NetSec.Net.reachK_complete NetSec.lower_sound > netsec.export"
+cmd /c "lake env leanexport NetSec -- NetSec.Home.guest_lan_isolated NetSec.Home.wan_router_isolated NetSec.Home.port_forward_reaches NetSec.Home.guest_reaches_internet NetSec.Home.dns_open_to_wan NetSec.Home.vpn_lan_least_privilege NetSec.Home.vpn_router_isolated NetSec.Home.vpn_guest_isolated NetSec.Home.vpn_clients_isolated NetSec.Home.vpn_reaches_nas NetSec.Home.vpn_reaches_dns NetSec.homeNet_guest_isolated NetSec.Net.reachK_complete NetSec.lower_sound > netsec.export"
 ```
 
 `nanoda.json` 寫成下面這樣，再執行工具鏈 `bin` 資料夾裡的 `nanoda_bin.exe nanoda.json`：
@@ -191,7 +199,7 @@ iptables-save 規則檔
 
 封包從 `a` 跳到 `c` 的條件是：有連結、`c` 的過濾器在介面 `ifaces a c` 下放行，然後套用 `c` 的 DNAT。DNAT 只看進入介面，因為 Linux 在 PREROUTING 還沒決定出口介面。
 
-**DNAT 和過濾的順序：** 模型在同一個位置先過濾、再做 DNAT，和 Linux 相反（Linux 先在 PREROUTING 做 DNAT，再過 FORWARD 或 INPUT）。所以 DNAT 只能放在過濾器全部放行的位置，家用範例的 6、7、8 就是這樣。
+**DNAT 和過濾的順序：** 模型在同一個位置先過濾、再做 DNAT，和 Linux 相反（Linux 先在 PREROUTING 做 DNAT，再過 FORWARD 或 INPUT）。所以 DNAT 只能放在過濾器全部放行的位置，家用範例的 6、7、8、12 就是這樣。
 
 **模型不處理路由。** 封包可以走任何過濾器放行的連結。這只會多出路徑，所以隔離證明仍然成立；但搜尋找到的路徑，在真實網路不一定存在。這裡的「只會多出路徑」是相對於 `link` 給定的連結；連結本身怎麼畫，是對拓撲的假設，例如第 7 節把收發位置分開。
 
@@ -259,13 +267,15 @@ def Isolated (lts) (pre post : Packet → Prop) (src dst : Fin n) : Prop :=
 依這條守則分成兩類處理：
 
 - **轉成 `opaque`（安全）：** 看不懂的條件，例如 `eth+` 這類介面前綴、`-f`、`--sport`、其他模組選項，以及用錯模組的選項（例如 `-m state --dport`）。理由見 4.4。
-- **直接報錯並附行號（不能猜）：** `-g`、未知的目標、未知的單橫線選項、舊式的 `--dport ! 22` 否定寫法、DNAT 範圍、引號不成對、同一個表出現兩次、規則寫在表的區塊外面、含有特殊字元的介面名稱。
+- **直接報錯並附行號（不能猜）：** 未知的目標、未知的單橫線選項、舊式的 `--dport ! 22` 否定寫法、DNAT 範圍、不連續的網路遮罩（例如 `/255.0.255.0`）、引號不成對、同一個表出現兩次、規則寫在表的區塊外面、含有特殊字元的介面名稱。
 
 ### 6.3 支援的範圍
 
 - 讀 `filter` 表的 INPUT、FORWARD 和 `nat` 表的 PREROUTING。
 - 自訂鏈直接展開。`RETURN` 轉成後續規則的前提條件 `¬m`；`nat` 表裡的 ACCEPT 也一樣，因為它代表「不再做 DNAT」。
-- 條件：`-s`、`-d`、`-p`（`-p 0` 和 `-p all` 都是所有協定）、`-i`、`-o`（`-i +` 代表任何介面）、`--dport`、`multiport --dports`、`conntrack --ctstate`、`state --state`。
+- `-j` 和 `-g`（goto）都會展開。兩者的差別在跳過去的鏈結束或遇到 `RETURN` 之後：`-j` 回到原本那條鏈的下一條規則；`-g` 回到更上一層，所以原本那條鏈剩下的規則看不到這些封包，模型用前提條件 `¬m` 表示。
+- 條件：`-s`、`-d`（`/24` 和舊版的 `/255.255.255.0` 寫法都可以）、`-p`（`-p 0` 和 `-p all` 都是所有協定）、`-i`、`-o`（`-i +` 代表任何介面）、`--dport`、`multiport --dports`、`conntrack --ctstate`、`state --state`。
+- 反向的埠範圍（例如 `60000:29`）讀成空範圍，和 Linux 核心一樣一律不符合。
 - 目標：ACCEPT、DROP、REJECT（當作丟棄）、RETURN、自訂鏈、DNAT。LOG、MARK 這類記錄或標記用的目標會略過。
 - 其他內建鏈和表（例如 `nat POSTROUTING` 的 MASQUERADE）不建模，產出檔會列出被略過的規則數。
 
@@ -277,6 +287,40 @@ def Isolated (lts) (pre post : Packet → Prop) (src dst : Fin n) : Prop :=
 
 規則原文和 `opaque` 文字只會出現在 `--` 單行註解裡。程式碼部分只由數字、固定的建構子和介面名稱組成。介面名稱只允許英數字和 `._-`，再用 `String.quote` 包成字串字面值，所以惡意的規則檔無法在產出檔裡插入 Lean 程式碼。
 
+### 6.6 用真實規則集測試（里程碑 1.5）
+
+資料來自 Diekmann 公開的 [`net-network`](https://github.com/diekmann/net-network)（commit `0fb55c5`），取其中 63 個 IPv4 的 `iptables-save` 檔。其中 55 個來自家用路由器、伺服器和公司防火牆；另外 8 個是慕尼黑工業大學（TUM）一個系所在不同日期的規則集，每份約 4,400 到 5,200 條規則。這些檔案用 CC BY-NC-SA 3.0 或 GPL 授權，和本專案的 Apache 2.0 不相容，所以沒有放進 repo，要自己下載。
+
+| 項目 | 結果 |
+|---|---|
+| 讀得進來 | 59 / 63 |
+| 讀不進來 | 4 個，都不是乾淨的 `iptables-save` 輸出。三個混著複製貼上留下的東西：說明文字、shell 提示字元、被終端機折斷的行、接在後面的 `ip addr` 輸出。一個把位址換成了匿名化用的 `<private_ip>`。讀取器都在出問題的那一行報錯 |
+| 展開自訂鏈後的規則數 | INPUT 1,745 條、FORWARD 40,520 條、DNAT 28 條 |
+| 最大的檔案 | 445 KB，FORWARD 5,230 條，0.41 秒讀完 |
+
+修正前只讀得進 55 個。測試找出四個讀取器的缺口，都已修正，也加進 `scripts/TestIptables.lean`：
+
+- **`-g`（goto）：** 原本一律報錯，有 2 個檔案用到。現在照 iptables 的語義展開（第 6.3 節）。
+- **舊版的網路遮罩 `/255.255.255.0`：** 原本報錯，現在換成 `/24`。不連續的遮罩仍然報錯。
+- **反向的埠範圍 `60000:29`：** 原本報錯。Linux 核心比對埠時檢查 `min ≤ port ≤ max`（`net/netfilter/xt_tcpudp.c` 的 `port_match`，`xt_multiport.c` 也一樣），反向範圍一律不符合，所以現在讀成空範圍。TUM 2015-05-13 那份就有一條這樣的規則，兩天後的版本已經改掉，看起來是打錯字。
+- **協定名稱 `igmp`、`ipv6`：** 原本不認得，變成 `opaque`；現在讀成協定 2 和 41。
+
+變成 `opaque` 的條件共 31,461 個，最常見的是：
+
+| 條件 | 次數 | 要精確建模需要什麼 |
+|---|---|---|
+| `-m tcp --tcp-flags` | 15,430 | 封包加上 TCP 旗標 |
+| `-m mac --mac-source` | 13,372 | 封包加上來源 MAC 位址 |
+| `-m limit --limit` | 892 | 不用建模：限流本來就每一跳不同，留在 `opaque` 才正確 |
+| `-m addrtype` | 527 | 每個位置的本機位址表 |
+| `--sport`（tcp、udp） | 246 | 封包加上來源埠 |
+| `-m icmp --icmp-type` | 213 | 封包加上 ICMP 類型 |
+| 介面前綴 `-i eth+`、`-o eth+` | 95 | Diekmann 的介面代數 |
+
+這次測試確認讀取器讀得進真實設定，而且看不懂的地方會報錯或變成 `opaque`。它沒有檢查讀出來的意思對不對；要檢查這點，得拿另一個獨立工具的答案來比，也就是 `PLAN.md` 的 2.5。
+
+重跑的方法：把那 63 個檔案下載到任一資料夾，再把路徑交給 `scripts/CheckRules.lean`。
+
 ## 7. 範例：家用路由器（`Examples/Home.lean`）
 
 每個網段拆成「送出」和「接收」兩個位置；路由器每個介面一個位置，再加上路由器本身：
@@ -285,16 +329,19 @@ def Isolated (lts) (pre post : Packet → Prop) (src dst : Fin n) : Prop :=
  0 網際網路（送出）──► 6 路由器，從 wan0 進來   ──┬──► 1 網際網路（接收）
  2 訪客網段（送出）──► 7 路由器，從 guest0 進來 ──┼──► 3 訪客網段（接收）
  4 主網段（送出）  ──► 8 路由器，從 lan0 進來   ──┼──► 5 主網段（接收）
+10 VPN 用戶（送出）──► 12 路由器，從 wg0 進來   ──┼──► 11 VPN 用戶（接收）
                                                   └──► 9 路由器本身的服務
 ```
 
-6、7、8 每一個都連到 1、3、5、9。各跳經過的規則鏈：
+6、7、8、12 每一個都連到 1、3、5、9、11。各跳經過的規則鏈：
 
-- 0 → 6、2 → 7、4 → 8：`nat PREROUTING`（DNAT），看得到進入介面。
-- 6、7、8 → 1、3、5：FORWARD 鏈，看得到進出兩個介面。
-- 6、7、8 → 9：INPUT 鏈，只有進入介面。
+- 0 → 6、2 → 7、4 → 8、10 → 12：`nat PREROUTING`（DNAT），看得到進入介面。
+- 6、7、8、12 → 1、3、5、11：FORWARD 鏈，看得到進出兩個介面。
+- 6、7、8、12 → 9：INPUT 鏈，只有進入介面。
 
 設定原文在 `examples/home.rules`。訪客網段的規則寫成 `! -i guest0 -j RETURN`、`-o wan0 -j ACCEPT`、`-j DROP`，也就是「從 guest0 進來的封包只能往 wan0 出去」。
+
+VPN 的規則在 `VPN` 鏈（第 37 到 39 行）：從 wg0 進來的封包，可以連 NAS 的 TCP 443（網頁介面）和 445（檔案分享），也可以往 wan0 出去上網，其他一律丟掉。WireGuard 本身走 UDP 51820，從 wan0 進到路由器（第 24 行）。模型只有 IPv4；通道若也承載 IPv6，`ip6tables` 要有同樣的政策。
 
 | 定理 | 意義 |
 |---|---|
@@ -302,19 +349,36 @@ def Isolated (lts) (pre post : Packet → Prop) (src dst : Fin n) : Prop :=
 | `wan_router_isolated` | 外網的新 TCP 連線到不了路由器本身的服務（SSH、管理介面），不管它宣稱的來源位址是什麼。 |
 | `port_forward_reaches` | 轉埠確實有效：外網連路由器公開位址的 HTTPS，會到達 NAS 所在的主網段。 |
 | `guest_reaches_internet` | 訪客可以上網。 |
-| `dns_open_to_wan` | **發現：** 外網的 DNS 查詢一定會被路由器接受，也就是開放式 DNS 解析器，可能被拿去做放大攻擊。修法：第 21 行加上 `-i lan0`；訪客也需要 DNS 時，再加一條 `-i guest0` 的規則。 |
+| `dns_open_to_wan` | **發現：** 外網的 DNS 查詢一定會被路由器接受，也就是開放式 DNS 解析器，可能被拿去做放大攻擊。修法：第 23 行加上 `-i lan0`；訪客也需要 DNS 時，再加一條 `-i guest0` 的規則。 |
+| `vpn_lan_least_privilege` | **VPN 不越權：** VPN 用戶發起的新連線，到了主網段一定是連 NAS 的 TCP 443 或 445。主網段的其他主機和 NAS 的其他埠都連不到。不管 VPN 用戶在封包裡填什麼位址都一樣。 |
+| `vpn_router_isolated` | VPN 用戶的新 TCP 連線到不了路由器本身的服務（SSH、管理介面）。DNS 查詢走 UDP，仍然可以用（`vpn_reaches_dns`）。 |
+| `vpn_guest_isolated` | VPN 用戶的新連線到不了訪客網段。 |
+| `vpn_clients_isolated` | 反方向：網際網路、訪客和主網段都無法對 VPN 用戶發起新連線。 |
+| `vpn_reaches_nas` | VPN 確實有效：VPN 用戶連得到 NAS 的檔案分享。 |
 
-`guest_region`、`wan_region` 用 `decide` 檢查區域對連結封閉：訪客封包離開區域 `[2, 7, 1, 3, 9]` 只能走 7 → 5 這一跳，外網封包離開區域 `[0, 6, 1, 3, 5]` 只能走 6 → 9 這一跳。兩個隔離定理只需要證明這一跳會被丟掉。
+`guest_region`、`wan_region` 用 `decide` 檢查區域對連結封閉：訪客封包離開區域 `[2, 7, 1, 3, 9, 11]` 只能走 7 → 5 這一跳，外網封包離開區域 `[0, 6, 1, 3, 5, 11]` 只能走 6 → 9 這一跳。兩個隔離定理只需要證明這一跳會被丟掉。
+
+VPN 的三個定理共用一個不變量 `vpnInv`。VPN 封包的區域是 `[10, 12, 1, 11]`，出口有三個（`vpn_region`）：
+
+- 12 → 3：一定被丟掉。
+- 12 → 5：只放行 NAS 的 443 和 445，所以不變量記下「到了 5 的封包一定符合 `nasFiles`」。
+- 12 → 9：只放行不是 TCP 的封包，所以不變量記下「到了 9 的封包不是 TCP」。
+
+三個定理都直接從這個不變量得出，每一跳的證明只寫一次（`vpn_step`）。反方向的 `vpn_clients_isolated` 用另一個區域 `[0, 2, 4, 6, 7, 8, 1, 3, 5, 9]`，出口是 6、7、8 → 11 這三跳，三跳都會被丟掉（`to_vpn_region`）。
 
 **確認定理不是空泛成立：**
 
 - 一個 `example` 確認 2 → 7 → 5 和 0 → 6 → 9 的連結都存在，所以擋住封包的是過濾規則，不是拓撲。
 - `guest_reaches_internet` 和 `port_forward_reaches` 確認起點真的送得出封包。
 - `leakyNet` 是加了一條常見錯誤規則 `-I FORWARD -o lan0 -j ACCEPT` 的路由器。在這個網路裡，訪客封包確實到得了 NAS，表示模型分得出兩種設定。
+- 另一個 `example` 確認 10 → 12 → 3、5、9 和 6、7、8 → 11 的連結都存在。
+- `vpn_reaches_nas` 確認 VPN 用戶真的連得到 NAS，所以 `vpn_lan_least_privilege` 不是因為 VPN 什麼都連不到才成立；`vpn_reaches_dns` 確認 VPN 用戶連得到路由器的 DNS。
+- `leakyVpnNet` 是在 FORWARD 最前面插入 `-I FORWARD -i wg0 -j ACCEPT` 的路由器，很多 WireGuard 教學把這行放在 `PostUp`。在這個網路裡，VPN 用戶連得到主網段另一台主機的 SSH，表示模型分得出兩種設定。
+- `guideNet` 是照多數教學在最後面加上 `-A FORWARD -i wg0 -j ACCEPT` 和 `-A FORWARD -o wg0 -j ACCEPT` 的路由器。第一行永遠不會生效，因為 `VPN` 鏈最後的 `-j DROP` 已經擋下所有從 wg0 進來的封包。第二行卻讓主網段連得到 VPN 用戶，違反 `vpn_clients_isolated`。所以照教學加這兩行並不是無害的。
 
-**範例的假設：接收位置是終點。** 收到封包的主機或網路，不會把它原封不動再轉送出去。主機之後送出的封包（回覆、轉送的副本）都算新封包，要從 0、2、4 重新出發，用另一個定理處理。
+**範例的假設：接收位置是終點。** 收到封包的主機或網路，不會把它原封不動再轉送出去。主機之後送出的封包（回覆、轉送的副本）都算新封包，要從 0、2、4、10 重新出發，用另一個定理處理。
 
-這個假設會少掉一些路徑。把網際網路的收發合成一個位置，訪客封包就能走 2 → 7 → 1 → 6，經 DNAT 到 5；把主網段的收發合成一個位置，外網封包就能走 0 → 6 → 5 → 8 → 9，被 LAN_SERVICES 放行。真實網路裡，這兩條路徑都需要中間有主機主動轉送。
+這個假設會少掉一些路徑。把網際網路的收發合成一個位置，訪客封包就能走 2 → 7 → 1 → 6，經 DNAT 到 5；把主網段的收發合成一個位置，外網封包就能走 0 → 6 → 5 → 8 → 9，被 LAN_SERVICES 放行，VPN 用戶的封包也能經過 NAS 走 10 → 12 → 5 → 8 → 9（所以 `vpn_router_isolated` 也依賴這個假設）。真實網路裡，這些路徑都需要中間有主機主動轉送。
 
 ## 8. 信任範圍：要相信哪些東西
 
@@ -329,16 +393,16 @@ def Isolated (lts) (pre post : Packet → Prop) (src dst : Fin n) : Prop :=
 
 ## 9. 檢查紀錄（2026-11-24、2026-12-06）
 
-第一次逐項檢查了 Lean 本身的漏洞、定理敘述和讀取器。完成介面建模（`PLAN.md` 的 2.6）後，又請一個沒看過開發過程的審查者獨立審查，依它的回報修正（9.2 表格最後四列），再把下面的檢查全部重跑一次。
+第一次逐項檢查了 Lean 本身的漏洞、定理敘述和讀取器。完成介面建模（`PLAN.md` 的 2.6）後，又請一個沒看過開發過程的審查者獨立審查，依它的回報修正了四個問題（9.2 表格從 `ifaces` 預設值那一列開始的四列），再把下面的檢查全部重跑一次。最後用 63 份真實規則集測試讀取器（第 6.6 節），之後又做了一次獨立審查，修正結果是表格最後四列。
 
 ### 9.1 Lean 層面：檢查過、沒有問題
 
 - 全專案沒有 `sorry`、`admit`、自訂 `axiom`、`native_decide`、`implemented_by`、`extern`、`unsafe`、`partial`、`set_option`、自訂 `macro`／`notation`／`instance`。
 - 所有定理的 `#print axioms` 只有三個標準公理，`canReach_of_tr` 連公理都沒用。
 - `lake env leanchecker` 在 Lean 核心裡重新重播所有 NetSec 宣告。
-- 用 `leanexport` 匯出主要定理和所有依賴，交給獨立實作的型別檢查器 `nanoda`（Rust 寫的，不共用 Lean 核心的程式碼），4708 個宣告全部通過。
+- 用 `leanexport` 匯出主要定理和所有依賴，交給獨立實作的型別檢查器 `nanoda`（Rust 寫的，不共用 Lean 核心的程式碼），4820 個宣告全部通過。
 - 比對用的 `==` 都是合法的相等判斷（`LawfulBEq`）；介面名稱的比較用 `decide`，核心可以直接算出結果。
-- 故意改壞五個地方，確認每一處都會被抓到，改回後再確認全部通過：`-o` 誤讀成進入介面、訪客規則改成可以往 `lan0` 出去、讀取器把 `-i` 和 `-o` 對調、上界近似忽略介面、DNAT 看得到出口介面。前兩個讓 `Home.lean` 編譯失敗，第三個讓讀取器檢查失敗，後兩個讓 `isolated_of_upper` 的證明失敗。
+- 故意改壞七個地方，確認每一處都會被抓到，改回後再確認全部通過：`-o` 誤讀成進入介面、訪客規則改成可以往 `lan0` 出去、讀取器把 `-i` 和 `-o` 對調、上界近似忽略介面、DNAT 看得到出口介面、VPN 規則拿掉 NAS 位址 `-d 192.168.1.10/32`、FORWARD 加上 `-o wg0 -j ACCEPT`。第一、二、六、七個讓 `Home.lean` 編譯失敗，第三個讓讀取器檢查失敗，第四、五個讓 `isolated_of_upper` 的證明失敗。
 
 ### 9.2 發現並修正的問題
 
@@ -354,7 +418,7 @@ def Isolated (lts) (pre post : Packet → Prop) (src dst : Fin n) : Prop :=
 | 讀取器 | 舊式否定 `--dport ! 22` 被讀成 `--dport 22` | 規則意思完全相反 | 報錯，要求把 `!` 寫在選項前面 |
 | 讀取器 | 註解裡的跳脫引號 `\"` 會打亂斷詞，把 `-j ACCEPT` 吞進註解 | 整條規則消失 | 斷詞器處理跳脫字元，引號不成對時報錯 |
 | 讀取器 | `-p 0` 被讀成「協定 0」 | 實際是「所有協定」，規則範圍變窄 | 當作所有協定 |
-| 讀取器 | 反向的埠範圍 `2000:1000` 被當成空範圍 | 規則永遠不符合 | 報錯 |
+| 讀取器 | 反向的埠範圍 `2000:1000` 被當成空範圍 | 規則永遠不符合 | 報錯（後來發現前提有誤，已改回，見本表倒數第四列） |
 | 讀取器 | 同一個表出現兩次時合併規則 | `iptables-restore` 會用後面的蓋掉前面的，模型卻兩份都用 | 報錯 |
 | 讀取器 | `--dport`、`--state`、`--comment` 不看所屬模組 | 別的模組的同名選項會被誤讀 | 只在正確的模組裡解讀，其他情況轉成 `opaque` |
 | 讀取器 | 多個 `--to-destination`、`! -j`、表外的規則都被默默接受 | 規則被部分忽略 | 全部報錯 |
@@ -363,8 +427,12 @@ def Isolated (lts) (pre post : Packet → Prop) (src dst : Fin n) : Prop :=
 | 語義 | DNAT 看得到出口介面 | PREROUTING 裡的 `-o` 條件可能被判成符合，模型會漏掉真實的改寫結果 | DNAT 只看進入介面 |
 | 文件 | 收發位置分開只被說成「送出去不會繞回來」，`guest_lan_isolated` 說涵蓋轉埠卻沒提中繼主機 | 讀者會低估這個假設 | 改寫成「接收位置是終點」，並列出被排除的路徑 |
 | 文件 | 說介面條件「不會變成 unknown」 | 和 `eth+` 是 `opaque` 矛盾 | 改成「寫明名稱的介面條件」 |
+| 讀取器 | 反向埠範圍改成報錯，但核心對反向範圍本來就一律不符合 | 有這種規則的真實檔案整份讀不進來 | 改回空範圍，和核心一致（第 6.6 節） |
+| 讀取器 | `-g` 和舊版網路遮罩一律報錯，`igmp`、`ipv6` 不認得 | 真實檔案讀不進來，或條件變成 `opaque` | 照 iptables 的語義支援（第 6.6 節） |
+| 讀取器 | 同一條規則寫了兩個目標（`-j A -g B`）時，後一個被默默忽略 | 規則被部分忽略 | 報錯 |
+| 文件 | 快速開始寫的是本機路徑 | 別人照著做會失敗 | 改成 `git clone` 後進入 `netsec-lean` |
 
-上面每個讀取器問題都先用小檔案重現，修正後再跑一次，確認現在要嘛翻譯正確、要嘛報錯。這些案例和介面的六種讀法（一般名稱、`-i +`、`eth+`、`! -i +`、`! -i eth+`、含引號的名稱）都收進 `scripts/TestIptables.lean`，目前 20 項全部通過。
+上面每個讀取器問題都先用小檔案重現，修正後再跑一次，確認現在要嘛翻譯正確、要嘛報錯。這些案例、介面的六種讀法（一般名稱、`-i +`、`eth+`、`! -i +`、`! -i eth+`、含引號的名稱），以及真實規則集找出的缺口，都收進 `scripts/TestIptables.lean`，目前 27 項全部通過。故意拿掉 `-g` 的前提條件 `¬m`，對應的案例會失敗。
 
 ## 10. 已知限制
 
@@ -375,9 +443,11 @@ def Isolated (lts) (pre post : Packet → Prop) (src dst : Fin n) : Prop :=
 - **連線追蹤：** 連線表本身沒有建模。DNAT 對每個封包重新套用規則，回程方向沒有建模，這只影響非 NEW 的封包。
 - **偽造來源位址：** 家用範例的定理靠介面分辨來源，不依賴來源位址。但若規則本身用 `-s` 判斷來源，定理仍然只在來源沒被偽造時才有意義。
 - **`reachK` 的完整性：** 有 DNAT 時還沒證明。
-- **只支援 IPv4。**
+- **VPN 的加密與金鑰：** 沒有建模。定理假設只有持有金鑰的用戶能從 wg0 送出封包，這部分由 WireGuard 負責。
+- **只支援 IPv4。** WireGuard 通道若也承載 IPv6，`ip6tables` 要有同樣的政策，VPN 的定理才有意義。
 - **`443#16` 這類字面值超出範圍時會默默取餘數。** 讀取器產生的檔案不會有這個問題，手寫時要注意。
-- **讀取器還沒用真實規則集測過**，例如 Diekmann 公開的 `net-network`。
+- **讀取器只確認過讀得進來：** 63 份真實規則集有 59 份讀得進來（第 6.6 節），但讀出來的意思還沒有和獨立工具比對過（`PLAN.md` 的 2.5）。
+- **常見但沒建模的條件：** TCP 旗標、來源 MAC、來源埠、ICMP 類型都是 `opaque`，在真實規則集裡占了大多數（第 6.6 節）。
 
 ## 11. 新增一個定理的步驟
 
@@ -387,5 +457,6 @@ def Isolated (lts) (pre post : Packet → Prop) (src dst : Fin n) : Prop :=
 4. 用 `net.isolated_of_upper (net.isolated_of_invariant _ inv ...)` 套起來，剩下的子目標：
    - 封包性質不變：通常用 `mem_dnatUpper_fields`。
    - 出口那一跳被擋下：通常用 `simp [Net.upper, net, router, side, <規則鏈>, evalApprox, Match.eval3, <假設>]`。
+   - 出口那一跳只放行某些封包時（例如 VPN 的 12 → 5），把「到了終點的封包符合什麼」也寫進 `inv`，`post` 寫成它的否定，做法見 `vpnInv`。
 5. 確認不是空泛成立：補一個 `example` 確認起點到終點的連結存在，再用 `reachK_sound` 證明起點真的送得出封包。
 6. 跑 `#print axioms`，確認只有三個標準公理。

@@ -16,12 +16,49 @@ def cases : List (String × String × Option (List String)) := [
   ("unbalanced quote is refused", filter "-A INPUT -m comment --comment \"a -j ACCEPT\n", none),
   ("-p 0 means every protocol", filter "-A INPUT -p 0 -s 10.0.0.0/8 -j ACCEPT\n",
     some ["(.srcPrefix (ipv4 10 0 0 0) 8) .accept"]),
-  ("reversed port range is refused", filter "-A INPUT -p tcp --dport 2000:1000 -j ACCEPT\n", none),
+  ("reversed port range matches no port, as in the kernel",
+    filter "-A INPUT -p tcp --dport 2000:1000 -j ACCEPT\n",
+    some ["(.and (.proto 6#8) (.dportRange 2000#16 1000#16)) .accept"]),
+  ("dotted netmask is a prefix length", filter "-A INPUT -s 10.0.0.0/255.0.0.0 -j ACCEPT\n",
+    some ["(.srcPrefix (ipv4 10 0 0 0) 8) .accept"]),
+  ("non-contiguous netmask is refused", filter "-A INPUT -s 10.0.0.0/255.0.255.0 -j ACCEPT\n",
+    none),
+  ("igmp is protocol 2", filter "-A INPUT -p igmp -j ACCEPT\n", some ["(.proto 2#8) .accept"]),
   ("underscore in a number is refused", filter "-A INPUT -s 10.1_0.0.0/16 -j ACCEPT\n", none),
   ("repeated table is refused", filter "" ++ filter "", none),
   ("rule outside a table is refused", "-A INPUT -j ACCEPT\n", none),
   ("! -j is refused", filter "-A INPUT ! -j ACCEPT\n", none),
-  ("goto is refused", filter "-A INPUT -g X\n", none),
+  ("goto to an undeclared chain is refused", filter "-A INPUT -g X\n", none),
+  ("goto skips the rest of the calling chain",
+    "*filter\n:INPUT DROP [0:0]\n:X - [0:0]\n-A INPUT -s 10.0.0.0/8 -g X\n-A INPUT -j ACCEPT\n\
+      -A X -p tcp -j DROP\nCOMMIT\n",
+    some ["(.and (.srcPrefix (ipv4 10 0 0 0) 8) (.proto 6#8)) .drop",
+      "(.not (.srcPrefix (ipv4 10 0 0 0) 8)) .accept"]),
+  ("two targets in one rule are refused",
+    "*filter
+:INPUT DROP [0:0]
+:A - [0:0]
+-A INPUT -j A -g A
+COMMIT
+", none),
+  ("RETURN after a goto from a user chain resumes the chain that jumped",
+    "*filter
+:INPUT DROP [0:0]
+:A - [0:0]
+:B - [0:0]
+-A INPUT -j A
+-A INPUT -j ACCEPT
+      -A A -p tcp -g B
+-A A -j DROP
+-A B -j RETURN
+-A B -j DROP
+COMMIT
+",
+    some ["(.and (.proto 6#8) (.not .any)) .drop", "(.not (.proto 6#8)) .drop", ".any .accept"]),
+  ("jump returns to the rest of the calling chain",
+    "*filter\n:INPUT DROP [0:0]\n:X - [0:0]\n-A INPUT -s 10.0.0.0/8 -j X\n-A INPUT -j ACCEPT\n\
+      -A X -p tcp -j DROP\nCOMMIT\n",
+    some ["(.and (.srcPrefix (ipv4 10 0 0 0) 8) (.proto 6#8)) .drop", ".any .accept"]),
   ("option of another module is opaque", filter "-A INPUT -m state --dport 22 -j ACCEPT\n",
     some ["(.opaque 0) .accept"]),
   ("each occurrence gets its own opaque id",

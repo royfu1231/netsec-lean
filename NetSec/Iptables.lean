@@ -17,9 +17,11 @@ The one rule the reader must keep: never make a rule match *more definitely* tha
 * `-i x` and `-o x` become `Match.iif x` and `Match.oif x` (milestone 2.6); `-i +` matches every
   interface. Names other than letters, digits and `._-` are an error.
 * Dropping a condition, dropping a rule, or misreading one is not safe, so everything else that
-  is not understood (`-g`, unknown targets, unknown single-dash options, old-style `--opt ! x`
-  negation, DNAT ranges, unbalanced quotes, repeated tables) is an error with a line number.
-* Only `filter` (`INPUT`, `FORWARD`) and `nat` (`PREROUTING`) are read, with user chains inlined.
+  is not understood (unknown targets, unknown single-dash options, old-style `--opt ! x`
+  negation, DNAT ranges, non-contiguous netmasks, unbalanced quotes, repeated tables) is an
+  error with a line number.
+* Only `filter` (`INPUT`, `FORWARD`) and `nat` (`PREROUTING`) are read, with user chains inlined
+  for both `-j` and `-g`.
   The generated file lists the rules of every other built-in chain or table as not modelled.
 -/
 
@@ -32,6 +34,7 @@ inductive Target where
   | ret
   | skip
   | call (chain : String)
+  | goto (chain : String)
   | dnat (addr : BitVec 32) (port : Option (BitVec 16))
 
 /-- One `-A` line, not yet parsed. -/
@@ -120,7 +123,12 @@ def parsePrefix (s : String) : Except String (BitVec 32 × Nat) :=
   | [a, l] =>
     match nat? l with
     | some n => if n ≤ 32 then return (← parseIPv4 a, n) else throw s!"bad prefix {s}"
-    | none => throw s!"netmask {s}: only /len is supported"
+    | none => do
+      -- Older `iptables-save` prints the mask dotted: `/255.255.255.0` is `/24`.
+      let mask := (← parseIPv4 l).toNat
+      match (List.range 33).find? (fun n => mask == 2 ^ 32 - 2 ^ (32 - n)) with
+      | some n => return (← parseIPv4 a, n)
+      | none => throw s!"netmask {s}: not contiguous"
   | _ => throw s!"bad prefix {s}"
 
 def parsePort (s : String) : Except String Nat :=
@@ -136,7 +144,10 @@ def parsePorts (s : String) : Except String Match := do
       pure (← if a.isEmpty then pure 0 else parsePort a,
         ← if b.isEmpty then pure 65535 else parsePort b)
     | _ => throw s!"bad port range {s}"
-  if hi < lo then throw s!"reversed port range {s}"
+  -- A reversed range such as `60000:29` matches no port: the kernel tests `min ≤ port ≤ max`
+  -- (`port_match` in `net/netfilter/xt_tcpudp.c`, and the same in `xt_multiport.c`).
+  -- ponytail: no warning is printed; the rule shows up in the generated file next to its source
+  -- line. Add a warnings list to `Config` if such typos should be flagged.
   pure (.dportRange (BitVec.ofNat 16 lo) (BitVec.ofNat 16 hi))
 
 def ctOf (line : Nat) (s : String) : P Match :=
@@ -148,8 +159,8 @@ def ctOf (line : Nat) (s : String) : P Match :=
   | _ => opaqueOf line s!"--ctstate {s}"
 
 def protoNumbers : List (String × Nat) :=
-  [("icmp", 1), ("tcp", 6), ("udp", 17), ("gre", 47), ("esp", 50), ("ah", 51), ("sctp", 132),
-    ("udplite", 136)]
+  [("icmp", 1), ("igmp", 2), ("tcp", 6), ("udp", 17), ("ipv6", 41), ("gre", 47), ("esp", 50),
+    ("ah", 51), ("sctp", 132), ("udplite", 136)]
 
 /-- Modules whose `--dport` is the destination port. `""`: `-p tcp --dport` without `-m`. -/
 def portModules : List String := ["", "tcp", "udp", "sctp", "udplite", "dccp"]
@@ -224,18 +235,19 @@ def parseRule (line : Nat) (chains : List String) (toks : List String) : P (Matc
   let mut m : Match := .any
   let mut mod := ""
   let mut tgt : Option String := none
+  let mut goto := false
   let mut opts : List (String × List String) := []
   for (neg, o, args) in ← groups toks do
     if neg && (tgt.isSome || ["-j", "--jump", "-g", "--goto", "-m", "--match"].contains o) then
       throw s!"`! {o}` is not supported"
-    if tgt.isSome then
+    if tgt.isSome && ["-j", "--jump", "-g", "--goto"].contains o then
+      throw "two targets in one rule"
+    else if tgt.isSome then
       opts := opts ++ [(o, args)]
-    else if o == "-j" || o == "--jump" then
+    else if ["-j", "--jump", "-g", "--goto"].contains o then
       match args with
-      | [t] => tgt := some t
-      | _ => throw "bad -j"
-    else if o == "-g" || o == "--goto" then
-      throw "-g (goto) is not supported"
+      | [t] => tgt := some t; goto := o == "-g" || o == "--goto"
+      | _ => throw s!"bad {o}"
     else if o == "-m" || o == "--match" then
       match args with
       | [x] => mod := x
@@ -246,7 +258,10 @@ def parseRule (line : Nat) (chains : List String) (toks : List String) : P (Matc
       | none => pure ()
   match tgt with
   | none => return (m, .skip)
-  | some t => return (m, ← target t opts chains)
+  | some t =>
+    if !goto then return (m, ← target t opts chains)
+    else if chains.contains t && opts.isEmpty then return (m, .goto t)
+    else throw s!"-g {t}: only a user chain without options"
 
 /-- Inline user chains. A `RETURN` becomes a guard `¬ m` on the rules after it. -/
 def flatten (chains : List String) (rules : List Raw) :
@@ -263,6 +278,11 @@ def flatten (chains : List String) (rules : List Raw) :
       | .skip => pure ()
       | .ret => g := mkAnd g (mkNot m)
       | .call c' => out := out ++ (← flatten chains rules fuel (path ++ [r.line]) here c')
+      | .goto c' =>
+        -- After `-g`, a `RETURN` or the end of `c'` goes back to *our* caller, so the rest of
+        -- this chain no longer sees the packets that matched.
+        out := out ++ (← flatten chains rules fuel (path ++ [r.line]) here c')
+        g := mkAnd g (mkNot m)
       | t => out := out.push (path ++ [r.line], here, t)
     return out.toList
 
