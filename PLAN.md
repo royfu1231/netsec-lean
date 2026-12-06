@@ -46,14 +46,14 @@
 | 2.2（已完成） | `reachK_sound`、`reachK_complete`：可執行搜尋找到的路徑都是真的；在不改寫封包的前提下，`n` 步內找得到所有路徑 | 正確性對 `k` 做歸納。完整性是第二項最難的部分：先證最短路徑不會重複經過同一個位置，再用鴿籠原理（Mathlib 的 `Fintype.exists_ne_map_eq_of_card_lt`）得出步數上界 | 中到大 |
 | 2.3（已完成） | 報告中的三個情境：訪客網路能否連到 NAS、外網能否進入管理介面、VPN 是否越權 | 用 `isolated_of_invariant`：圈出封包可能到達的位置（「區域」），證明封包在每一跳和每次改寫後都留在區域內，而目的地不在區域內，不需要搜尋或 `bv_decide`。區域在連結上封閉這件事用 `decide` 檢查，出口那一跳再用過濾器證明會被丟掉，或只放行允許的封包。`Examples/Home.lean` 從 `examples/home.rules` 讀入設定後證了五件事：訪客的新連線完全到不了主網段（`guest_lan_isolated`，含轉埠，也不管訪客填什麼來源位址）、外網的新 TCP 連線進不了路由器本身（`wan_router_isolated`，同樣不依賴來源位址）、轉埠確實能到 NAS（`port_forward_reaches`），以及一個發現：路由器對整個網際網路開放 DNS（`dns_open_to_wan`，用下界近似證明，對任何 opaque 條件都成立），還有 VPN 不越權：VPN 用戶的新連線到了主網段，一定是連 NAS 的 443 或 445（`vpn_lan_least_privilege`），也到不了路由器的 TCP 服務和訪客網段（`vpn_router_isolated`、`vpn_guest_isolated`）；反方向，網際網路、訪客和主網段都無法對 VPN 用戶發起新連線（`vpn_clients_isolated`）。VPN 的出口那一跳只放行特定封包，所以不變量除了區域，也記下「到了主網段的封包長什麼樣」，三個 VPN 定理共用這個不變量（`vpnInv`）。有多條路徑、各自經過不同過濾、找不到簡單不變量時，才改用 `reachK` 搭配 `bv_decide` | 中 |
 | 2.4（已完成） | DNAT／轉埠 | 改寫改成「可能結果的串列」：真實語義只有一個結果，上界近似在條件未知時同時保留改寫前後兩種封包。`dnat_upper_sound` 證明上界包含真實結果，`isolated_of_upper` 因此對 DNAT 仍然成立。隔離用 `isolated_of_invariant` 證，不需要步數上界。還沒做：有改寫時 `reachK` 的完整性（`reachK_complete` 目前只涵蓋不改寫的情形） | 大 |
-| 2.5 | 與 Batfish 對照 | 把同一份拓撲和規則交給 Batfish 分析，比對兩邊的答案。不一致時，要嘛模型有錯，要嘛 1.5 的解析器有錯 | 中 |
+| 2.5（已完成，範圍縮小） | 與 Batfish 對照 | 原本要把同一份規則交給 Batfish。實測 Batfish 2026.08.27 讀不了：帶 `-m` 的規則整條丟掉，跳轉和 `RETURN` 跳過，`filter` 表沒有掛到任何介面（README 第 12.1 節）。所以改成比對語義：`scripts/Batfish.lean` 把 `HomeConfig` 翻成 Juniper SRX 設定（每個介面一個區域，FORWARD 變成區域間的安全政策，INPUT 變成介面的輸入過濾器，DNAT 變成目的位址 NAT），`scripts/batfish_check.py` 逐條比對 288 條流量，再用 Batfish 搜尋所有封包對照六個隔離定理，結果完全一致。讀取器因此仍然沒有獨立工具可以比對；兩邊用的是同一份解析結果 | 中 |
 | 2.6（已完成） | 介面建模（`-i`、`-o`） | `Net.ifaces a c` 給每一跳 `a → c` 標上進出介面，`Match.iif`、`Match.oif` 逐跳比對，`Semantics` 的接受與改寫因此改成看「哪一跳」而不是「哪個位置」。解析器把 `-i x`、`-o x` 轉成介面比對，`-i +` 視為任何介面；`eth+` 這類前綴仍是 `opaque`（升級方向：Diekmann 的介面代數）。家用範例改用 `-i lo`、`-i lan0`、`! -i guest0` 寫規則，隔離定理不再需要「來源位址可信」的假設。`ifaces` 沒有預設值，DNAT 只看進入介面 | 中 |
 
 ## 順序
 
 最快拿到第一個「真實設定下的隔離定理」的路線是 1.1 → 1.2 → 2.1 → 2.2 → 2.3。1.3、1.4、1.5、2.4、2.5 可以在這條路線完成後再做，彼此獨立。
 
-目前進度：1.1、1.2、1.5、2.1、2.2、2.3、2.4、2.6 已完成。所有定理都沒有 `sorry`，`#print axioms` 只出現三個標準公理。下一步：2.5（拿 Batfish 的答案比對讀取器和模型）。
+目前進度：1.1、1.2、1.5、2.1、2.2、2.3、2.4、2.5、2.6 已完成。所有定理都沒有 `sorry`，`#print axioms` 只出現三個標準公理。還沒做的是 1.3、1.4，以及有 DNAT 時 `reachK` 的完整性。
 
 ## 刻意不在這兩項處理的部分
 

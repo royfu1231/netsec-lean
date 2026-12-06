@@ -17,6 +17,7 @@ It builds on [CSLib](https://github.com/leanprover/cslib) and uses its labelled 
 9. Review record (2026-11-24, 2026-12-06)
 10. Known limitations
 11. How to add a theorem
+12. Cross-check with Batfish (milestone 2.5)
 
 ---
 
@@ -63,6 +64,12 @@ Test the reader on real rule sets (download the data first; see section 6.6):
 
 ```powershell
 lake env lean --run scripts/CheckRules.lean <rules>...
+```
+
+Compare the model with Batfish's answers (needs Docker and pybatfish; see section 12.5):
+
+```powershell
+python scripts/batfish_check.py
 ```
 
 List the axioms that a theorem uses:
@@ -122,6 +129,8 @@ packet filter semantics PacketFilter.lean ──► network semantics Topology.l
 | `NetSec/Iptables.lean` | The `iptables-save` reader and the Lean source printer |
 | `scripts/GenConfig.lean` | Command-line entry point |
 | `scripts/TestIptables.lean` | Regression check for the reader: every problem fixed in section 9.2, plus how interfaces are read |
+| `scripts/CheckRules.lean` | Runs the reader over a batch of real rule sets (section 6.6) |
+| `scripts/Batfish.lean`, `scripts/batfish_check.py` | Translate the model into a Juniper SRX configuration and compare with Batfish's answers (section 12) |
 | `examples/home.rules` | Example configuration |
 | `NetSec/Examples/HomeConfig.lean` | The model generated from the example configuration; do not edit it by hand |
 | `NetSec/Examples/Home.lean` | The example network and its theorems |
@@ -317,7 +326,7 @@ Before the fixes only 55 files were read. The test found four gaps in the reader
 | `-m icmp --icmp-type` | 213 | The ICMP type in the packet |
 | Interface prefixes `-i eth+`, `-o eth+` | 95 | Diekmann's interface algebra |
 
-This test shows that the reader reads real configurations and that whatever it does not understand is either refused or made `opaque`. It does not check that the meaning it reads is right; that needs the answers of an independent tool to compare against, which is milestone 2.5 in `PLAN.md`.
+This test shows that the reader reads real configurations and that whatever it does not understand is either refused or made `opaque`. It does not check that the meaning it reads is right. The plan was to let Batfish read the same files and compare (milestone 2.5 in `PLAN.md`), but Batfish cannot read rules like these (section 12.1), so there is still no independent tool to compare the reader with.
 
 To rerun it, download the 63 files into any folder and pass their paths to `scripts/CheckRules.lean`.
 
@@ -349,7 +358,7 @@ The VPN rules are in the `VPN` chain (lines 37 to 39). A packet that comes in on
 | `wan_router_isolated` | A new TCP connection from the internet never reaches the router's own services (SSH, the admin page), whatever source address it claims. |
 | `port_forward_reaches` | The port forward works: an HTTPS connection from the internet to the router's public address reaches the main LAN, where the NAS is. |
 | `guest_reaches_internet` | Guests can use the internet. |
-| `dns_open_to_wan` | **Finding:** the router always accepts DNS queries from the internet. It is an open resolver, which can be abused for amplification attacks. Fix: add `-i lan0` to line 23, and add a second rule with `-i guest0` if guests need DNS too. |
+| `dns_open_to_wan` | **Finding:** the router accepts DNS queries from the internet: INPUT accepts a query from an internet host whatever the opaque condition, and the rule restricts neither source nor interface. It is an open resolver, which can be abused for amplification attacks. Fix: add `-i lan0` to line 23, and add a second rule with `-i guest0` if guests need DNS too. |
 | `vpn_lan_least_privilege` | **The VPN grants no more than intended:** every new connection that a VPN user opens and that arrives in the main LAN goes to the NAS on TCP 443 or 445. Other hosts in the main LAN and other ports on the NAS are out of reach. This holds whatever addresses the VPN user writes into the packet. |
 | `vpn_router_isolated` | A new TCP connection from a VPN user never reaches the router's own services (SSH, the admin page). DNS queries use UDP and still work (`vpn_reaches_dns`). |
 | `vpn_guest_isolated` | A new connection from a VPN user never reaches the guest LAN. |
@@ -393,7 +402,7 @@ A proved theorem means that its conclusion is reliable as long as all of the fol
 
 ## 9. Review record (2026-11-24, 2026-12-06)
 
-The first review went through Lean-level loopholes, the theorem statements and the reader one by one. After interface modelling (milestone 2.6 in `PLAN.md`) was finished, a reviewer that had not seen the development reviewed it independently. Its findings were fixed (the four rows of the table in 9.2 starting with the one about the `ifaces` default), and every check below was run again. Finally the reader was tested on 63 real rule sets (section 6.6) and reviewed independently once more; the fixes are the last four rows of the table.
+The first review went through Lean-level loopholes, the theorem statements and the reader one by one. After interface modelling (milestone 2.6 in `PLAN.md`) was finished, a reviewer that had not seen the development reviewed it independently. Its findings were fixed (the four rows of the table in 9.2 starting with the one about the `ifaces` default), and every check below was run again. Finally the reader was tested on 63 real rule sets (section 6.6) and reviewed independently once more; the fixes are the last four rows of the table. After the Batfish cross-check (section 12) was finished it was reviewed independently again; those fixes are described in sections 12.2 to 12.4.
 
 ### 9.1 Lean level: checked, no problems
 
@@ -403,6 +412,11 @@ The first review went through Lean-level loopholes, the theorem statements and t
 - `leanexport` exports the main theorems with all their dependencies, and `nanoda`, an independent type checker written in Rust that shares no code with the Lean kernel, accepts all 4820 declarations.
 - Every `==` used in a match is a lawful equality test (`LawfulBEq`). Interface names are compared with `decide`, which the kernel evaluates directly.
 - Seven deliberate breakages were each caught and then undone, after which everything passed again: `-o` reading the input interface, the guest rule allowing `lan0` instead of `wan0`, the reader swapping `-i` and `-o`, the upper approximation ignoring interfaces, DNAT seeing the output interface, the VPN rule without the NAS address `-d 192.168.1.10/32`, and FORWARD with `-o wg0 -j ACCEPT` added. The first, second, sixth and seventh make `Home.lean` fail to compile, the third fails the reader check, and the fourth and fifth break the proof of `isolated_of_upper`.
+- The Batfish cross-check (section 12) was broken in four places, one at a time. Each was caught, and after each was undone it was back to 0 disagreements:
+  - The translation's input filters no longer pass DNAT packets: TCP 443 from `wan0` to the router's four addresses disagrees (4).
+  - The model counts `-m limit` as over the limit: ICMP from all four sides to the router's four addresses disagrees (16).
+  - The translation lets the internet reach VPN clients: 7 flows disagree, and so does the search "the internet delivers nothing to VPN clients" (8 in all).
+  - The opaque condition is pinned to the wrong rule: `Batfish.lean` fails to compile, and the script stops after printing Lean's error.
 
 ### 9.2 Problems found and fixed
 
@@ -446,7 +460,7 @@ Each reader problem was first reproduced with a small file and then rerun after 
 - **VPN encryption and keys:** not modelled. The theorems assume that only users with a key can send on wg0; that is WireGuard's job.
 - **IPv4 only.** If the WireGuard tunnel also carries IPv6, `ip6tables` needs the same policy for the VPN theorems to mean anything.
 - **Literals such as `443#16` silently wrap when out of range.** Files generated by the reader never do this; take care when writing them by hand.
-- **The reader has only been checked to read real files:** 59 of 63 real rule sets are read (section 6.6), but the meaning it reads has not yet been compared with an independent tool (milestone 2.5 in `PLAN.md`).
+- **The reader has only been checked to read real files:** 59 of 63 real rule sets are read (section 6.6), but the meaning it reads has not been compared with an independent tool. Batfish cannot read rules like these, so only the model's semantics could be compared with it (section 12).
 - **Common conditions that are not modelled:** TCP flags, source MAC addresses, source ports and ICMP types are all `opaque`, and they make up most of the conditions in real rule sets (section 6.6).
 
 ## 11. How to add a theorem
@@ -460,3 +474,66 @@ Each reader problem was first reproduced with a small file and then rerun after 
    - If the exit hop lets some packets through (such as the VPN's 12 → 5), also put what arriving packets satisfy into `inv` and make `post` its negation, as `vpnInv` does.
 5. Check that the theorem is not vacuous: add an `example` showing that links from start to end exist, and use `reachK_sound` to show that packets from the start do get somewhere.
 6. Run `#print axioms` and confirm that only the three standard axioms appear.
+
+## 12. Cross-check with Batfish (milestone 2.5)
+
+[Batfish](https://github.com/batfish/batfish) is a widely used tool for analysing network configurations. It can trace a single packet and search all packets. If its answer differs from the model's, at least one of them is wrong. The versions used were Batfish 2026.08.27 and pybatfish 2026.09.17.
+
+### 12.1 Batfish cannot read `home.rules`
+
+Batfish reads iptables as the configuration of a host. Given `examples/home.rules` directly:
+
+- **Every rule with `-m` is dropped whole**, with only the warning "Do not support complicated iptables rules yet". This includes conntrack, multiport, comment and limit, and even the `-m tcp` and `-m udp` that `iptables-save` adds by itself.
+- **Jumps to user chains and `-j RETURN` are skipped**, each with a warning.
+- **The remaining rules ignore interfaces.** `-i` and `-o` are not part of the match condition, so in the INPUT chain on its own, `-i lo -j ACCEPT` accepts every packet.
+- **No rule is attached to any interface.** In the test, all four interfaces had no incoming or outgoing filter. Judging by the Batfish source (`IptablesVendorConfiguration.applyAsOverlay`), it attaches only the `mangle` table's PREROUTING and POSTROUTING to interfaces.
+
+So in Batfish's view, the internet reaches the router's SSH and every host in the main LAN. It cannot check these rules directly.
+
+### 12.2 Comparing a translation instead
+
+`scripts/Batfish.lean` translates `HomeConfig`, the definitions the theorems are about, into a Juniper SRX configuration, one of the firewall formats Batfish supports most fully:
+
+- Every interface is a security zone.
+- The FORWARD chain becomes a security policy for every pair of zones, including traffic that leaves through the interface it came in on.
+- The INPUT chain becomes an input filter on every interface. Packets addressed to the router itself go through the INPUT rules; other packets pass on to NAT and the security policies. Packets that DNAT will rewrite pass first, because Linux applies DNAT before it chooses between INPUT and FORWARD.
+- DNAT becomes a destination-NAT rule.
+
+During the translation every interface test and the connection state are already decided for each hop (new connections only), and what remains is spread over several Junos terms. What cannot be translated is refused rather than guessed: an opaque condition other than the one below, a negated packet test, one field tested twice, ports without a protocol, DNAT to one of the router's own addresses (the input filter lets DNAT packets pass, so they would skip INPUT), and an INPUT rule for none of the router's addresses (a broadcast address, say). The file's one opaque condition, `-m limit` on ICMP to the router, counts as under the limit on both sides; the script checks that it is still the last INPUT rule.
+
+The rules file has no interface addresses, so the script's `plan` supplies them: wan0 is 198.51.100.1/24 with the default route via 198.51.100.254, guest0 is 192.168.50.1/24, lan0 is 192.168.1.1/24 and wg0 is 10.8.0.1/24. The script checks with `decide` that `plan` matches the interfaces of `Home.net`.
+
+`scripts/batfish_check.py` compares in two ways:
+
+1. **288 flows, one at a time.** They start at the 4 interfaces, go to 9 destination addresses and use 8 services (TCP 22, 80, 443, 445, UDP 53, 67, 51820 and ICMP), all as new connections. The model computes with `reachK` where each flow can arrive. Batfish traces each flow twice: with filters off, routing shows which side the packet is meant for; with filters on, it shows whether the packet gets there. At the side routing aims at, the two must agree: whatever Batfish delivers there, the model delivers there too, and whatever Batfish drops, the model does not deliver there. A flow that routing sends nowhere stops the script.
+2. **Searches over all packets.** Batfish's `reachability` searches every packet from any source address, against the six isolation theorems. Batfish constrains a packet's address before DNAT and says only "delivered", not where. So for each side the script makes a copy of the translation that keeps only the security policies into that side. Batfish applies those after DNAT, so in that copy "delivered" means delivered at that side. A few searches must find something (the port forward, DNS, VPN to the NAS), which shows that the search conditions are not wrong. The searches that name the NAS address start at wg0, which has no DNAT; the script stops if that changes.
+
+### 12.3 Results
+
+- **288 flows, 0 disagreements.**
+- **16 searches, all agreeing with the theorems.** For example, Batfish finds no packet from the guest network that is delivered into the main LAN, as `guest_lan_isolated` says, and it does find internet DNS queries that the router accepts, as `dns_open_to_wan` says.
+- The model has no routing, so a flow often also "arrives" at a side that routing would not send it to, 252 times in total. This is the "only adds paths" of section 10 and does not affect the isolation theorems.
+
+The first version of the searches looked for packets "delivered" anywhere and excluded the internet side's subnet (198.51.100.0/24) by address, because Batfish also counts deliveries there. An independent review pointed out that Batfish checks that address before DNAT, so the exclusion also hid the router's public address, the very address DNAT forwards from. One wan0 search also left TCP 443 out entirely. The per-side copies above replaced the exclusion.
+
+### 12.4 What the comparison confirms
+
+- **Confirmed:** on the same rules, the model and Batfish agree on first match, on NAT before the forwarding policies, and on how INPUT and FORWARD split the traffic, for the side that routing picks.
+- **Not checked independently:** interface tests and connection state are decided in Lean before Batfish sees the rules, and "DNAT packets pass the input filter first" is written into the translation. Batfish only confirms the result.
+- **The reader is not confirmed.** The translation starts from the reader's output, so both sides use the same parse, and Batfish cannot read the file itself (12.1). Whether the reader reads correctly still rests on manual review and `scripts/TestIptables.lean`.
+- **The translation itself could be wrong.** A wrong translation would make the two sides disagree, though. Four deliberate breakages of the translation and the model were all caught (section 9.1).
+- The 288 flows are a sample with 8 fixed services; a port outside them is covered only by the searches. Only the 16 searches are exhaustive, and they follow Batfish's routing.
+
+### 12.5 Running it again
+
+It needs Docker (on Windows, Docker inside WSL works) and Python 3.10 or later:
+
+```powershell
+docker run -d -p 127.0.0.1:9996:9996 batfish/batfish
+pip install pybatfish
+python scripts/batfish_check.py
+```
+
+Batfish has no login, so `127.0.0.1` keeps it off the local network.
+
+It takes about 2 minutes. If anything disagrees, the script prints each disagreement and exits with code 1.
