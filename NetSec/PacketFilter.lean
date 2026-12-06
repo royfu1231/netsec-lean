@@ -130,6 +130,27 @@ theorem Match.eval3_infoLE (m : Match) (oracle : Nat → Packet → Bool) (io : 
   | «opaque» => exact Or.inl rfl
   | _ => exact Value.InfoLE.refl _
 
+/-- The match has no opaque condition, so the model interprets all of it. -/
+def Match.isKnown : Match → Bool
+  | .not m => m.isKnown
+  | .and m₁ m₂ | .or m₁ m₂ => m₁.isKnown && m₂.isKnown
+  | .opaque _ => false
+  | _ => true
+
+/-- A known match has a definite three-valued answer, and it is the concrete one. -/
+theorem Match.eval3_of_isKnown {m : Match} (h : m.isKnown) (oracle : Nat → Packet → Bool)
+    (io : Ifaces) (p : Packet) : m.eval3 io p = Value.ofBool (m.eval oracle io p) := by
+  induction m with
+  | not m ih => simp [isKnown, eval3, eval, ih h, Value.ofBool_not] at h ⊢
+  | and m₁ m₂ ih₁ ih₂ =>
+    simp only [isKnown, Bool.and_eq_true] at h
+    simp [eval3, eval, ih₁ h.1, ih₂ h.2, Value.ofBool_and]
+  | or m₁ m₂ ih₁ ih₂ =>
+    simp only [isKnown, Bool.and_eq_true] at h
+    simp [eval3, eval, ih₁ h.1, ih₂ h.2, Value.ofBool_or]
+  | «opaque» => simp [isKnown] at h
+  | _ => rfl
+
 structure Rule where
   m : Match
   action : Action
@@ -182,6 +203,18 @@ theorem lower_sound (default : Action) (rs : List Rule) (io : Ifaces) (p : Packe
     simp only [eval]
     cases h3 : r.m.eval3 io p <;> cases hb : r.m.eval oracle io p <;> cases ha : r.action <;>
       simp_all
+
+/-- Milestone 1.3: with no opaque condition in the rules, both approximations are the real
+firewall, for every oracle. -/
+theorem evalApprox_of_isKnown (dir : Approx) (oracle : Nat → Packet → Bool) (default : Action)
+    (rs : List Rule) (h : ∀ r ∈ rs, r.m.isKnown) (io : Ifaces) (p : Packet) :
+    evalApprox dir default rs io p = eval oracle default rs io p := by
+  induction rs with
+  | nil => rfl
+  | cons r rs ih =>
+    simp only [List.mem_cons, forall_eq_or_imp] at h
+    simp only [evalApprox, eval, r.m.eval3_of_isKnown h.1 oracle io p]
+    cases r.m.eval oracle io p <;> cases dir <;> cases r.action <;> simp [ih h.2]
 
 /-! ## Destination NAT (milestone 2.4)
 
@@ -265,6 +298,15 @@ example : evalApprox .lower .drop guestRules {} guestToNas = .drop := by decide
 -- For LAN traffic only the opaque rule decides, so the approximations disagree.
 example : evalApprox .upper .drop guestRules {} lanToNas = .accept := by decide
 example : evalApprox .lower .drop guestRules {} lanToNas = .drop := by decide
+-- That disagreement needs the opaque rule: the drop rule alone is known, so 1.3 applies to it.
+example : ¬ ∀ r ∈ guestRules, r.m.isKnown := by decide
+example (oracle : Nat → Packet → Bool) :
+    evalApprox .lower .drop (guestRules.take 1) {} lanToNas =
+      eval oracle .drop (guestRules.take 1) {} lanToNas :=
+  evalApprox_of_isKnown _ _ _ _ (by decide) _ _
+-- Every interpreted condition is known, so `isKnown` is not too strict for 1.3 to apply.
+example : (Match.not (.or .any (.and (.ct .new) (.and (.iif "a") (.and (.oif "b")
+    (.and (.proto 6#8) (.dportRange 1#16 2#16))))))).isKnown := by decide
 -- Interface matches compare names exactly; `-o` never matches where there is no output interface.
 example : (Match.iif "lan0").eval3 { iif := some "lan0" } lanToNas = .true := by decide
 example : (Match.iif "lan0").eval3 { iif := some "lan1" } lanToNas = .false := by decide

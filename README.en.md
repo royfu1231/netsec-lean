@@ -87,7 +87,7 @@ lake env leanchecker NetSec.PacketFilter NetSec.Topology NetSec.Iptables NetSec.
 The second one exports the theorems and hands them to `nanoda`, a separate implementation of the type checker. The command goes through `cmd /c` because the `>` of Windows PowerShell 5.1 writes UTF-16, which `nanoda` cannot read:
 
 ```powershell
-cmd /c "lake env leanexport NetSec -- NetSec.Home.guest_lan_isolated NetSec.Home.wan_router_isolated NetSec.Home.port_forward_reaches NetSec.Home.guest_reaches_internet NetSec.Home.dns_open_to_wan NetSec.Home.vpn_lan_least_privilege NetSec.Home.vpn_router_isolated NetSec.Home.vpn_guest_isolated NetSec.Home.vpn_clients_isolated NetSec.Home.vpn_reaches_nas NetSec.Home.vpn_reaches_dns NetSec.homeNet_guest_isolated NetSec.Net.reachK_complete NetSec.lower_sound > netsec.export"
+cmd /c "lake env leanexport NetSec -- NetSec.Home.guest_lan_isolated NetSec.Home.wan_router_isolated NetSec.Home.port_forward_reaches NetSec.Home.guest_reaches_internet NetSec.Home.dns_open_to_wan NetSec.Home.vpn_lan_least_privilege NetSec.Home.vpn_router_isolated NetSec.Home.vpn_guest_isolated NetSec.Home.vpn_clients_isolated NetSec.Home.vpn_reaches_nas NetSec.Home.vpn_reaches_dns NetSec.homeNet_guest_isolated NetSec.Net.reachK_complete NetSec.lower_sound NetSec.evalApprox_of_isKnown > netsec.export"
 ```
 
 Write `nanoda.json` as below, then run `nanoda_bin.exe nanoda.json` from the toolchain's `bin` folder:
@@ -180,6 +180,8 @@ So the upper approximation accepts the most packets, the lower one accepts the f
 - `lower_sound`: every packet that the lower approximation accepts is accepted by the real firewall, whatever the oracle is.
 
 These two theorems also show why an extra `opaque` condition is always safe: it can only widen the upper approximation and narrow the lower one. The conclusions become more conservative, never wrong.
+
+Conversely, `evalApprox_of_isKnown` shows that the approximations lose precision only at `opaque` conditions: when no rule has one (checked by `Match.isKnown`), the upper approximation, the lower approximation and the real firewall give the same result, whatever the oracle is.
 
 ### 4.5 DNAT (port forwarding)
 
@@ -409,7 +411,7 @@ The first review went through Lean-level loopholes, the theorem statements and t
 - The project contains no `sorry`, `admit`, custom `axiom`, `native_decide`, `implemented_by`, `extern`, `unsafe`, `partial`, `set_option`, or custom `macro`, `notation` or `instance`.
 - `#print axioms` shows only the three standard axioms for every theorem; `canReach_of_tr` uses no axiom at all.
 - `lake env leanchecker` replays every NetSec declaration in the Lean kernel.
-- `leanexport` exports the main theorems with all their dependencies, and `nanoda`, an independent type checker written in Rust that shares no code with the Lean kernel, accepts all 4820 declarations.
+- `leanexport` exports the main theorems with all their dependencies, and `nanoda`, an independent type checker written in Rust that shares no code with the Lean kernel, accepts all 4829 declarations.
 - Every `==` used in a match is a lawful equality test (`LawfulBEq`). Interface names are compared with `decide`, which the kernel evaluates directly.
 - Seven deliberate breakages were each caught and then undone, after which everything passed again: `-o` reading the input interface, the guest rule allowing `lan0` instead of `wan0`, the reader swapping `-i` and `-o`, the upper approximation ignoring interfaces, DNAT seeing the output interface, the VPN rule without the NAS address `-d 192.168.1.10/32`, and FORWARD with `-o wg0 -j ACCEPT` added. The first, second, sixth and seventh make `Home.lean` fail to compile, the third fails the reader check, and the fourth and fifth break the proof of `isolated_of_upper`.
 - The Batfish cross-check (section 12) was broken in four places, one at a time. Each was caught, and after each was undone it was back to 0 disagreements:

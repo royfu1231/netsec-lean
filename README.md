@@ -87,7 +87,7 @@ lake env leanchecker NetSec.PacketFilter NetSec.Topology NetSec.Iptables NetSec.
 第二個把定理匯出，交給另一套實作 `nanoda`。用 `cmd /c` 轉向輸出，是因為 Windows PowerShell 5.1 的 `>` 會寫成 UTF-16，`nanoda` 讀不了：
 
 ```powershell
-cmd /c "lake env leanexport NetSec -- NetSec.Home.guest_lan_isolated NetSec.Home.wan_router_isolated NetSec.Home.port_forward_reaches NetSec.Home.guest_reaches_internet NetSec.Home.dns_open_to_wan NetSec.Home.vpn_lan_least_privilege NetSec.Home.vpn_router_isolated NetSec.Home.vpn_guest_isolated NetSec.Home.vpn_clients_isolated NetSec.Home.vpn_reaches_nas NetSec.Home.vpn_reaches_dns NetSec.homeNet_guest_isolated NetSec.Net.reachK_complete NetSec.lower_sound > netsec.export"
+cmd /c "lake env leanexport NetSec -- NetSec.Home.guest_lan_isolated NetSec.Home.wan_router_isolated NetSec.Home.port_forward_reaches NetSec.Home.guest_reaches_internet NetSec.Home.dns_open_to_wan NetSec.Home.vpn_lan_least_privilege NetSec.Home.vpn_router_isolated NetSec.Home.vpn_guest_isolated NetSec.Home.vpn_clients_isolated NetSec.Home.vpn_reaches_nas NetSec.Home.vpn_reaches_dns NetSec.homeNet_guest_isolated NetSec.Net.reachK_complete NetSec.lower_sound NetSec.evalApprox_of_isKnown > netsec.export"
 ```
 
 `nanoda.json` 寫成下面這樣，再執行工具鏈 `bin` 資料夾裡的 `nanoda_bin.exe nanoda.json`：
@@ -180,6 +180,8 @@ iptables-save 規則檔
 - `lower_sound`：下界放行的封包，不論 oracle 是什麼，真實防火牆都放行。
 
 這兩個定理也說明了「多一個 `opaque` 條件永遠安全」：它只會讓上界更寬、下界更窄，結論變保守，但不會變錯。
+
+反過來，`evalApprox_of_isKnown` 說明近似只在 `opaque` 條件上失去精確度：規則裡沒有 `opaque` 條件時（用 `Match.isKnown` 檢查），上界、下界和真實防火牆的結果完全相同，不論 oracle 是什麼。
 
 ### 4.5 DNAT（轉埠）
 
@@ -409,7 +411,7 @@ VPN 的三個定理共用一個不變量 `vpnInv`。VPN 封包的區域是 `[10,
 - 全專案沒有 `sorry`、`admit`、自訂 `axiom`、`native_decide`、`implemented_by`、`extern`、`unsafe`、`partial`、`set_option`、自訂 `macro`／`notation`／`instance`。
 - 所有定理的 `#print axioms` 只有三個標準公理，`canReach_of_tr` 連公理都沒用。
 - `lake env leanchecker` 在 Lean 核心裡重新重播所有 NetSec 宣告。
-- 用 `leanexport` 匯出主要定理和所有依賴，交給獨立實作的型別檢查器 `nanoda`（Rust 寫的，不共用 Lean 核心的程式碼），4820 個宣告全部通過。
+- 用 `leanexport` 匯出主要定理和所有依賴，交給獨立實作的型別檢查器 `nanoda`（Rust 寫的，不共用 Lean 核心的程式碼），4829 個宣告全部通過。
 - 比對用的 `==` 都是合法的相等判斷（`LawfulBEq`）；介面名稱的比較用 `decide`，核心可以直接算出結果。
 - 故意改壞七個地方，確認每一處都會被抓到，改回後再確認全部通過：`-o` 誤讀成進入介面、訪客規則改成可以往 `lan0` 出去、讀取器把 `-i` 和 `-o` 對調、上界近似忽略介面、DNAT 看得到出口介面、VPN 規則拿掉 NAS 位址 `-d 192.168.1.10/32`、FORWARD 加上 `-o wg0 -j ACCEPT`。第一、二、六、七個讓 `Home.lean` 編譯失敗，第三個讓讀取器檢查失敗，第四、五個讓 `isolated_of_upper` 的證明失敗。
 - Batfish 對照（第 12 節）也故意改壞四處，每次只改一處，都被抓到，改回後又回到 0 個不一致：
