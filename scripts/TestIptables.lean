@@ -24,6 +24,8 @@ def cases : List (String × String × Option (List String)) := [
   ("non-contiguous netmask is refused", filter "-A INPUT -s 10.0.0.0/255.0.255.0 -j ACCEPT\n",
     none),
   ("igmp is protocol 2", filter "-A INPUT -p igmp -j ACCEPT\n", some ["(.proto 2#8) .accept"]),
+  ("UNTRACKED is a connection state",
+    filter "-A INPUT -m conntrack --ctstate UNTRACKED -j DROP\n", some ["(.ct .untracked) .drop"]),
   ("underscore in a number is refused", filter "-A INPUT -s 10.1_0.0.0/16 -j ACCEPT\n", none),
   ("repeated table is refused", filter "" ++ filter "", none),
   ("rule outside a table is refused", "-A INPUT -j ACCEPT\n", none),

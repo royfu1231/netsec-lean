@@ -31,7 +31,7 @@
 | 1.1（已完成） | `Match.eval3_infoLE`：三值語義給出確定答案時，跟任何 oracle 的結果一致 | 對 `Match` 做歸納。`not` 用 CSLib 的 `Value.InfoLE.compl` 和 `Value.ofBool_not`，`and` 用 `Value.InfoLE.inf` 和 `Value.ofBool_and` | 小 |
 | 1.2（已完成） | `upper_sound`、`lower_sound`：上界涵蓋真實接受的封包，下界只接受真實一定接受的封包 | 對規則串列做歸納，依 `eval3` 的三種值分情況，套用 1.1 | 小 |
 | 1.3（已完成） | 精確性：規則裡沒有 `opaque` 條件時，上界、下界和真實語義三者相同 | 先定義 `Match.isKnown`，證明它成立時 `eval3` 等於 `Value.ofBool (eval ..)`，再對規則歸納得到 `evalApprox_of_isKnown` | 小 |
-| 1.4 | 遮蔽規則偵測：找出永遠不會生效的規則，並證明刪掉它不影響結果 | 定義「前面規則的聯集涵蓋這條規則」，證明刪除後 `eval` 不變。功能對應 Batfish 的 `filterLineReachability` | 中 |
+| 1.4（已完成） | 遮蔽規則偵測：找出永遠不會生效的規則，並證明刪掉它不影響結果 | 把封包集合當成盒子，用三值邏輯判斷規則在盒子上的結果，一路切到每一塊都有答案（`covers`）。證明 `covers` 回答 `true` 時刪掉不影響 `eval`（`eval_erase_of_covers`），再推廣到整串規則的旗標（`eval_unflagged_shadowed`）。功能對應 Batfish 的 `filterLineReachability` | 中 |
 | 1.5（已完成） | 讀入 `iptables-save` 的子集，轉成 `List Rule` | `NetSec/Iptables.lean` 讀入 `filter` 的 INPUT、FORWARD 和 `nat` 的 PREROUTING，自訂鏈直接展開（`-j` 和 `-g` 都是），`RETURN` 轉成後續規則的前提條件。`scripts/GenConfig.lean` 把結果印成 Lean 原始碼，每條規則上方附來源行號與原文，定理只依賴這份產出檔，所以解析器不在信任範圍內，但產出檔要人工對照原始規則。`-i`、`-o` 轉成介面比對（2.6）；看不懂的條件（`eth+` 這類介面前綴、`--sport`、其他模組選項）轉成 `opaque`；會改變結果又無法建模的語法（未知目標、DNAT 範圍、不連續的網路遮罩）一律報錯並附行號，不會靜默丟掉。其他內建鏈與資料表（例如 `nat POSTROUTING` 的 MASQUERADE、`mangle`）列在產出檔的「未建模」清單。真實規則集測試：Diekmann 公開的 `net-network` 裡 63 份 IPv4 規則集，乾淨的 59 份全部讀得進來，另外 4 份混了複製貼上的文字或匿名化佔位字，都在出錯的那一行報錯。過程中補上 `-g`、舊式網路遮罩、反向埠範圍（照核心讀成空範圍）和 `igmp`、`ipv6`。結果見 `README.md` 第 6.6 節。這只確認讀得進來，讀出來的意思要靠 2.5 比對 | 中 |
 
 ## 第二項：網路可達性與隔離（`NetSec/Topology.lean`）
@@ -53,7 +53,7 @@
 
 最快拿到第一個「真實設定下的隔離定理」的路線是 1.1 → 1.2 → 2.1 → 2.2 → 2.3。1.3、1.4、1.5、2.4、2.5 可以在這條路線完成後再做，彼此獨立。
 
-目前進度：1.1、1.2、1.3、1.5、2.1、2.2、2.3、2.4、2.5、2.6 已完成。所有定理都沒有 `sorry`，`#print axioms` 只出現三個標準公理。還沒做的是 1.4，以及有 DNAT 時 `reachK` 的完整性。
+目前進度：1.1、1.2、1.3、1.4、1.5、2.1、2.2、2.3、2.4、2.5、2.6 已完成。所有定理都沒有 `sorry`，`#print axioms` 只出現三個標準公理。還沒做的是有 DNAT 時 `reachK` 的完整性。
 
 ## 刻意不在這兩項處理的部分
 

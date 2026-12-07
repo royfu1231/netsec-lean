@@ -27,12 +27,15 @@ open Cslib.Logic.Kleene
 open scoped Cslib.Logic.Kleene.Value
 
 /-- Connection-tracking state, modelled as a packet field as in Diekmann et al.: a theorem about
-`ct = .new` packets is a theorem about connection attempts. -/
+`ct = .new` packets is a theorem about connection attempts. The five states are the ones
+`-m conntrack --ctstate` tests; every packet is in exactly one of them. `untracked` packets are
+the ones the `raw` table exempts from tracking (`-j NOTRACK`, `-j CT --notrack`). -/
 inductive CtState where
   | new
   | established
   | related
   | invalid
+  | untracked
   deriving DecidableEq, Repr
 
 /-- Lets `simp` decide `ct` tests on known states. -/

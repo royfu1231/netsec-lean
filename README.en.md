@@ -14,7 +14,7 @@ It builds on [CSLib](https://github.com/leanprover/cslib) and uses its labelled 
 6. Layer 3: reading `iptables-save` (`Iptables.lean`)
 7. Example: a home router (`Examples/Home.lean`)
 8. What you have to trust
-9. Review record (2026-11-24, 2026-12-06)
+9. Review record (2026-11-24, 2026-12-06, 2026-12-07)
 10. Known limitations
 11. How to add a theorem
 12. Cross-check with Batfish (milestone 2.5)
@@ -60,7 +60,7 @@ After changing the reader, run its regression check:
 lake env lean --run scripts/TestIptables.lean
 ```
 
-Test the reader on real rule sets (download the data first; see section 6.6):
+Test the reader on real rule sets and list their shadowed rules (download the data first; see section 6.6):
 
 ```powershell
 lake env lean --run scripts/CheckRules.lean <rules>...
@@ -81,13 +81,13 @@ lake env lean <a file containing #print axioms>
 Recheck the proofs with two independent checkers (section 9.1). The first one replays every declaration in the Lean kernel and takes 3 to 4 minutes:
 
 ```powershell
-lake env leanchecker NetSec.PacketFilter NetSec.Topology NetSec.Iptables NetSec.Examples.HomeConfig NetSec.Examples.Home
+lake env leanchecker NetSec.PacketFilter NetSec.Shadowing NetSec.Topology NetSec.Iptables NetSec.Examples.HomeConfig NetSec.Examples.Home
 ```
 
 The second one exports the theorems and hands them to `nanoda`, a separate implementation of the type checker. The command goes through `cmd /c` because the `>` of Windows PowerShell 5.1 writes UTF-16, which `nanoda` cannot read:
 
 ```powershell
-cmd /c "lake env leanexport NetSec -- NetSec.Home.guest_lan_isolated NetSec.Home.wan_router_isolated NetSec.Home.port_forward_reaches NetSec.Home.guest_reaches_internet NetSec.Home.dns_open_to_wan NetSec.Home.vpn_lan_least_privilege NetSec.Home.vpn_router_isolated NetSec.Home.vpn_guest_isolated NetSec.Home.vpn_clients_isolated NetSec.Home.vpn_reaches_nas NetSec.Home.vpn_reaches_dns NetSec.homeNet_guest_isolated NetSec.Net.reachK_complete NetSec.lower_sound NetSec.evalApprox_of_isKnown > netsec.export"
+cmd /c "lake env leanexport NetSec -- NetSec.Home.guest_lan_isolated NetSec.Home.wan_router_isolated NetSec.Home.port_forward_reaches NetSec.Home.guest_reaches_internet NetSec.Home.dns_open_to_wan NetSec.Home.vpn_lan_least_privilege NetSec.Home.vpn_router_isolated NetSec.Home.vpn_guest_isolated NetSec.Home.vpn_clients_isolated NetSec.Home.vpn_reaches_nas NetSec.Home.vpn_reaches_dns NetSec.homeNet_guest_isolated NetSec.Net.reachK_complete NetSec.lower_sound NetSec.evalApprox_of_isKnown NetSec.eval_unflagged_shadowed > netsec.export"
 ```
 
 Write `nanoda.json` as below, then run `nanoda_bin.exe nanoda.json` from the toolchain's `bin` folder:
@@ -125,11 +125,12 @@ packet filter semantics PacketFilter.lean ──► network semantics Topology.l
 | File | Contents |
 |---|---|
 | `NetSec/PacketFilter.lean` | Packets, the interfaces of a hop, match conditions, three-valued semantics, upper and lower approximations, DNAT |
+| `NetSec/Shadowing.lean` | Finds rules that never get a turn, and proves that deleting them changes nothing (section 4.7) |
 | `NetSec/Topology.lean` | Network structure, transition semantics, the definition of isolation and the ways to prove it, executable search |
 | `NetSec/Iptables.lean` | The `iptables-save` reader and the Lean source printer |
 | `scripts/GenConfig.lean` | Command-line entry point |
 | `scripts/TestIptables.lean` | Regression check for the reader: every problem fixed in section 9.2, plus how interfaces are read |
-| `scripts/CheckRules.lean` | Runs the reader over a batch of real rule sets (section 6.6) |
+| `scripts/CheckRules.lean` | Runs the reader over a batch of real rule sets and lists their shadowed rules (section 6.6) |
 | `scripts/Batfish.lean`, `scripts/batfish_check.py` | Translate the model into a Juniper SRX configuration and compare with Batfish's answers (section 12) |
 | `examples/home.rules` | Example configuration |
 | `NetSec/Examples/HomeConfig.lean` | The model generated from the example configuration; do not edit it by hand |
@@ -195,6 +196,26 @@ Conversely, `evalApprox_of_isKnown` shows that the approximations lose precision
 ### 4.6 A guard on `ipv4`
 
 `ipv4 a b c d` uses `decide` to check that all four numbers are below 256 where the address is written. Without that check, `BitVec.ofNat` would silently turn `1.2.3.300` into `1.2.4.44`, and the theorem would be about a different address.
+
+### 4.7 Shadowed rules (`Shadowing.lean`, milestone 1.4)
+
+When the earlier rules together already match every packet that a rule can match, that rule never gets a turn, and deleting it changes nothing. This is what Batfish's `filterLineReachability` looks for. A rule that matches no packet at all (one that requires both TCP and UDP, say) counts too.
+
+- `covers fuel pre r`: checks whether `pre` covers `r`, cutting the box at most `fuel` levels deep (boxes are explained below).
+- `eval_erase_of_covers`: when `covers fuel pre r` holds, deleting `r` from `pre ++ r :: post` changes the result for no packet and no oracle.
+- `shadowed rs`: goes through the rules in order and flags the ones that the rules kept before them cover.
+- `eval_unflagged_shadowed`: after deleting every flagged rule, the remaining rules give the same result as the original list.
+
+**How coverage is checked:** a set of packets is treated as a "box" with one range per field. Addresses and the port lie in an interval of numbers; the protocol, the connection state and the interfaces are either one value or any value except a few listed ones. `Match.evalBox` judges a rule on a box in three-valued logic: `true` if every packet in the box matches, `false` if none does, `unknown` if both kinds are there. A box is done when `r` surely misses all of it, or when one earlier rule surely matches all of it. Otherwise the box is cut in two at an edge of a condition that is still undecided, and each half is checked again.
+
+**The order of the cuts decides the speed:** the box is first cut only by `r`'s own conditions, until they split it no further; only then are the earlier rules looked at, and those that surely miss the box are dropped first. `evalBox` computes the right operand of `and` and `or` first. The reader puts the preconditions left by `RETURN` on the left and the rule's own condition on the right; the preconditions can run to over two thousand conditions, and they need no work when the right operand already decides the result. `shadowed` lets the cutting for each rule go at most twice the number of conditions in the kept rules and `r`, plus one, levels deep; when that runs out the answer is `false`. This limits the depth, not the number of boxes, so large files are still slow. With these three changes the first 800 rules of the TUM 2015-05-13 file take 3.5 seconds instead of 31 minutes, and the 210 flagged rules are exactly the same as before; a whole file of 4,400 to 5,200 rules still takes 3 to 50 minutes (section 6.6).
+
+**Why only the "covered" answer is proved:** a `true` from `covers` comes with a proof (`covers_sound`); a `false` does not. `opaque` conditions are always `unknown` on a box, and three-valued logic cannot see that "`c` or not `c`" always holds, so some rules that are in fact covered are missed. A miss only makes the result conservative; it never leads anyone to delete the wrong rule.
+
+**Things to watch:**
+
+- The model treats an `opaque` condition as a property of the packet at that hop. But modules such as `-m recent --set`, `quota`, `statistic --mode nth` and `hashlimit` have side effects: a packet passing a rule can update their state even if the rule does not match in the end. If a flagged rule uses such a module, check it yourself before deleting it.
+- A user chain is copied into every place that jumps to it, and each copy is checked on its own, so the report for real rule sets is by path (section 6.6).
 
 ## 5. Layer 2: network reachability and isolation (`Topology.lean`)
 
@@ -330,6 +351,23 @@ Before the fixes only 55 files were read. The test found four gaps in the reader
 
 This test shows that the reader reads real configurations and that whatever it does not understand is either refused or made `opaque`. It does not check that the meaning it reads is right. The plan was to let Batfish read the same files and compare (milestone 2.5 in `PLAN.md`), but Batfish cannot read rules like these (section 12.1), so there is still no independent tool to compare the reader with.
 
+**Shadowed rules (milestone 1.4):** `CheckRules.lean` also runs `shadowed` (section 4.7) on the INPUT and FORWARD rules of each file and lists the rules it flags. A user chain is copied into every chain that jumps to it and each copy is checked on its own, so the results are paths: `l.15 > l.44` is the rule at line 44, reached through the jump at line 15. One line can have several paths. Deleting the line leaves the result unchanged only when every one of its paths is flagged and no chain that is not modelled (`OUTPUT`, say) jumps to its chain.
+
+| Item | 55 ordinary files | 8 TUM files |
+|---|---|---|
+| Read | 51 | 8 |
+| Files with a flagged rule | 16 | 8 |
+| Flagged paths | 957 | 9,155 |
+| Lines on those paths | 84 | 8,116 |
+| Lines with every path flagged, safe to delete | 53 (in 13 files) | 285 |
+| Checking time | 5.8 seconds in all | 3 to 50 minutes per file, 2.7 hours in all |
+
+Deleting all the flagged paths leaves the result unchanged; `eval_unflagged_shadowed` guarantees this, provided the reader expanded the chains correctly (section 6.1). The "safe to delete" row is not proved: a separate script grouped the paths into lines and checked the jumps.
+
+- **psa 2016-07-07:** lines 21 and 25 are identical to lines 13 and 14 (`--dport 22`, `--dport 80`), so the copies are never reached.
+- **memphis:** line 44 is an ACCEPT after the `-j filter_DEFAULT` on line 43. The last rule of `filter_DEFAULT` is `-j DROP` (line 26), so no packet comes back from it to line 44.
+- **TUM:** most flagged paths are rules that cannot match on that path. For example, FORWARD line 162 sends packets whose destination is multicast (`224.0.0.0/4`) into `filter_96`, and 136 of the 157 rules in `filter_96` accept only unicast destinations, so all of them are flagged on the path through line 162. The same rules still matter through line 161 and cannot be deleted; that is why only 285 of the 8,116 lines can go. The lines that can go are of two kinds. Some repeat a source range: in the 2015-05-13 file, line 302 is the same as line 296. The tcp rules for that range repeat too, but they carry `--tcp-flags`, and each occurrence is a different `opaque` (section 6.4), so they are not flagged. The others are like memphis: `filter_108` jumps to `filter_DEFAULT` on line 893, so lines 894 to 909 are never reached.
+
 To rerun it, download the 63 files into any folder and pass their paths to `scripts/CheckRules.lean`.
 
 ## 7. Example: a home router (`Examples/Home.lean`)
@@ -402,16 +440,16 @@ A proved theorem means that its conclusion is reliable as long as all of the fol
 5. **The topology matches the real wiring.** `link` and `ifaces` in `net` are written by hand; check that each location sits behind the right interface, and accept the dead-end assumption of section 7.
 6. **The gap between the model and the real iptables is acceptable.** Section 10 lists the known gaps.
 
-## 9. Review record (2026-11-24, 2026-12-06)
+## 9. Review record (2026-11-24, 2026-12-06, 2026-12-07)
 
-The first review went through Lean-level loopholes, the theorem statements and the reader one by one. After interface modelling (milestone 2.6 in `PLAN.md`) was finished, a reviewer that had not seen the development reviewed it independently. Its findings were fixed (the four rows of the table in 9.2 starting with the one about the `ifaces` default), and every check below was run again. Finally the reader was tested on 63 real rule sets (section 6.6) and reviewed independently once more; the fixes are the last four rows of the table. After the Batfish cross-check (section 12) was finished it was reviewed independently again; those fixes are described in sections 12.2 to 12.4.
+The first review went through Lean-level loopholes, the theorem statements and the reader one by one. After interface modelling (milestone 2.6 in `PLAN.md`) was finished, a reviewer that had not seen the development reviewed it independently. Its findings were fixed (the four rows of the table in 9.2 starting with the one about the `ifaces` default), and every check below was run again. Finally the reader was tested on 63 real rule sets (section 6.6) and reviewed independently once more; the fixes are the last four rows of the table. After the Batfish cross-check (section 12) was finished it was reviewed independently again; those fixes are described in sections 12.2 to 12.4. After milestones 1.3 and 1.4, a reviewer that had not seen the development reviewed both; the fixes are the last five rows of the table in 9.2, and every check below was run again.
 
 ### 9.1 Lean level: checked, no problems
 
 - The project contains no `sorry`, `admit`, custom `axiom`, `native_decide`, `implemented_by`, `extern`, `unsafe`, `partial`, `set_option`, or custom `macro`, `notation` or `instance`.
 - `#print axioms` shows only the three standard axioms for every theorem; `canReach_of_tr` uses no axiom at all.
 - `lake env leanchecker` replays every NetSec declaration in the Lean kernel.
-- `leanexport` exports the main theorems with all their dependencies, and `nanoda`, an independent type checker written in Rust that shares no code with the Lean kernel, accepts all 4829 declarations.
+- `leanexport` exports the main theorems with all their dependencies, and `nanoda`, an independent type checker written in Rust that shares no code with the Lean kernel, accepts all 5015 declarations.
 - Every `==` used in a match is a lawful equality test (`LawfulBEq`). Interface names are compared with `decide`, which the kernel evaluates directly.
 - Seven deliberate breakages were each caught and then undone, after which everything passed again: `-o` reading the input interface, the guest rule allowing `lan0` instead of `wan0`, the reader swapping `-i` and `-o`, the upper approximation ignoring interfaces, DNAT seeing the output interface, the VPN rule without the NAS address `-d 192.168.1.10/32`, and FORWARD with `-o wg0 -j ACCEPT` added. The first, second, sixth and seventh make `Home.lean` fail to compile, the third fails the reader check, and the fourth and fifth break the proof of `isolated_of_upper`.
 - The Batfish cross-check (section 12) was broken in four places, one at a time. Each was caught, and after each was undone it was back to 0 disagreements:
@@ -419,6 +457,7 @@ The first review went through Lean-level loopholes, the theorem statements and t
   - The model counts `-m limit` as over the limit: ICMP from all four sides to the router's four addresses disagrees (16).
   - The translation lets the internet reach VPN clients: 7 flows disagree, and so does the search "the internet delivers nothing to VPN clients" (8 in all).
   - The opaque condition is pinned to the wrong rule: `Batfish.lean` fails to compile, and the script stops after printing Lean's error.
+- Milestones 1.3 and 1.4 were broken in 21 places, one at a time. Each was caught, and after each was undone everything passed again. Sixteen break a proof: for example `isKnown` treating `opaque` as known, the upper end of an address interval one too high, `noCt` forgetting `untracked`, and `shadowed` dropping a rule that is not covered from the kept rules. The other five only change where boxes are cut, so the proofs still hold, but a `decide` example fails: for example a cut one off, or a limit of one cut.
 
 ### 9.2 Problems found and fixed
 
@@ -447,8 +486,13 @@ The first review went through Lean-level loopholes, the theorem statements and t
 | Reader | `-g` and old-style netmasks were refused; `igmp` and `ipv6` were unknown | Real files could not be read, or conditions became `opaque` | Supported with the iptables semantics (section 6.6) |
 | Reader | A rule with two targets (`-j A -g B`) silently ignored the second one | Part of the rule was ignored | Refused |
 | Docs | The quick start used a local path | Following it elsewhere failed | Now `git clone`, then `cd netsec-lean` |
+| Semantics | Only four connection states; UNTRACKED (packets marked with `-j NOTRACK` in the `raw` table) was missing | After rules for all four states, the final DROP was judged never to get a turn, and deleting it lets untracked packets through. Line 49 of the real rule set sargon was flagged because of this, although it still takes effect for untracked packets | `CtState` gained `untracked`, and the reader knows `--ctstate UNTRACKED` |
+| 1.4 | The shadowing report printed a list of positions that no theorem constrained; with wrong positions every proof still went through | The report could point at another rule | One flag per rule; the deletion theorem `eval_unflagged_shadowed` speaks about those flags directly |
+| 1.4 | A user chain is checked once per copy, but the report gave only the source line | Deleting a line that is shadowed on one path only would change the other paths | The report lists whole paths; a line can go only when every path to it is flagged (section 6.6) |
+| Docs | "Deleting it changes nothing" did not mention modules with side effects | Deleting a rule with `-m recent --set` changes what later rules match | Described in section 4.7 |
+| Speed | Every cut of a box filtered all the earlier rules again and recomputed the cuts | The TUM rule sets could not be checked: the first 200 rules alone took 200 seconds | The order of the cuts changed (section 4.7); the first 800 rules now take 3.5 seconds instead of 31 minutes, with the same rules flagged as before, and a whole file 3 to 50 minutes |
 
-Each reader problem was first reproduced with a small file and then rerun after the fix, to confirm that the reader now either translates the input correctly or refuses it. These cases, the six ways of writing interfaces (a plain name, `-i +`, `eth+`, `! -i +`, `! -i eth+`, and a name containing a quote) and the gaps found with real rule sets are collected in `scripts/TestIptables.lean`; all 27 currently pass. Removing the `¬m` guard that `-g` adds makes the matching case fail.
+Each reader problem was first reproduced with a small file and then rerun after the fix, to confirm that the reader now either translates the input correctly or refuses it. These cases, the six ways of writing interfaces (a plain name, `-i +`, `eth+`, `! -i +`, `! -i eth+`, and a name containing a quote) and the gaps found with real rule sets are collected in `scripts/TestIptables.lean`; all 28 currently pass. Removing the `¬m` guard that `-g` adds makes the matching case fail.
 
 ## 10. Known limitations
 
@@ -463,6 +507,7 @@ Each reader problem was first reproduced with a small file and then rerun after 
 - **IPv4 only.** If the WireGuard tunnel also carries IPv6, `ip6tables` needs the same policy for the VPN theorems to mean anything.
 - **Literals such as `443#16` silently wrap when out of range.** Files generated by the reader never do this; take care when writing them by hand.
 - **The reader has only been checked to read real files:** 59 of 63 real rule sets are read (section 6.6), but the meaning it reads has not been compared with an independent tool. Batfish cannot read rules like these, so only the model's semantics could be compared with it (section 12).
+- **Shadowing detection proves only what it finds:** a flagged rule can surely be deleted, but a rule that is not flagged may still never take effect (section 4.7). If a rule uses a module with side effects, check it yourself before deleting it. The report is by path, and a line can go only when it is flagged on every path (section 6.6).
 - **Common conditions that are not modelled:** TCP flags, source MAC addresses, source ports and ICMP types are all `opaque`, and they make up most of the conditions in real rule sets (section 6.6).
 
 ## 11. How to add a theorem

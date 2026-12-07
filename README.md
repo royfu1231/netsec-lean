@@ -14,7 +14,7 @@
 6. 第三層：讀入 `iptables-save`（`Iptables.lean`）
 7. 範例：家用路由器（`Examples/Home.lean`）
 8. 信任範圍：要相信哪些東西
-9. 檢查紀錄（2026-11-24、2026-12-06）
+9. 檢查紀錄（2026-11-24、2026-12-06、2026-12-07）
 10. 已知限制
 11. 新增一個定理的步驟
 12. 與 Batfish 對照（里程碑 2.5）
@@ -60,7 +60,7 @@ lake env lean --run scripts/GenConfig.lean examples/home.rules NetSec.HomeConfig
 lake env lean --run scripts/TestIptables.lean
 ```
 
-用真實規則集測讀取器（資料要另外下載，見第 6.6 節）：
+用真實規則集測讀取器，同時列出遮蔽規則（資料要另外下載，見第 6.6 節）：
 
 ```powershell
 lake env lean --run scripts/CheckRules.lean <規則檔>...
@@ -81,13 +81,13 @@ lake env lean <寫了 #print axioms 的檔案>
 用兩個獨立檢查器重跑證明（第 9.1 節）。第一個在 Lean 核心裡重新重播所有宣告，約 3 到 4 分鐘：
 
 ```powershell
-lake env leanchecker NetSec.PacketFilter NetSec.Topology NetSec.Iptables NetSec.Examples.HomeConfig NetSec.Examples.Home
+lake env leanchecker NetSec.PacketFilter NetSec.Shadowing NetSec.Topology NetSec.Iptables NetSec.Examples.HomeConfig NetSec.Examples.Home
 ```
 
 第二個把定理匯出，交給另一套實作 `nanoda`。用 `cmd /c` 轉向輸出，是因為 Windows PowerShell 5.1 的 `>` 會寫成 UTF-16，`nanoda` 讀不了：
 
 ```powershell
-cmd /c "lake env leanexport NetSec -- NetSec.Home.guest_lan_isolated NetSec.Home.wan_router_isolated NetSec.Home.port_forward_reaches NetSec.Home.guest_reaches_internet NetSec.Home.dns_open_to_wan NetSec.Home.vpn_lan_least_privilege NetSec.Home.vpn_router_isolated NetSec.Home.vpn_guest_isolated NetSec.Home.vpn_clients_isolated NetSec.Home.vpn_reaches_nas NetSec.Home.vpn_reaches_dns NetSec.homeNet_guest_isolated NetSec.Net.reachK_complete NetSec.lower_sound NetSec.evalApprox_of_isKnown > netsec.export"
+cmd /c "lake env leanexport NetSec -- NetSec.Home.guest_lan_isolated NetSec.Home.wan_router_isolated NetSec.Home.port_forward_reaches NetSec.Home.guest_reaches_internet NetSec.Home.dns_open_to_wan NetSec.Home.vpn_lan_least_privilege NetSec.Home.vpn_router_isolated NetSec.Home.vpn_guest_isolated NetSec.Home.vpn_clients_isolated NetSec.Home.vpn_reaches_nas NetSec.Home.vpn_reaches_dns NetSec.homeNet_guest_isolated NetSec.Net.reachK_complete NetSec.lower_sound NetSec.evalApprox_of_isKnown NetSec.eval_unflagged_shadowed > netsec.export"
 ```
 
 `nanoda.json` 寫成下面這樣，再執行工具鏈 `bin` 資料夾裡的 `nanoda_bin.exe nanoda.json`：
@@ -125,11 +125,12 @@ iptables-save 規則檔
 | 檔案 | 內容 |
 |---|---|
 | `NetSec/PacketFilter.lean` | 封包、每一跳的介面、比對條件、三值語義、上下界近似、DNAT |
+| `NetSec/Shadowing.lean` | 找出永遠輪不到的規則，並證明刪掉不影響結果（第 4.7 節） |
 | `NetSec/Topology.lean` | 網路結構、狀態轉移語義、隔離的定義與證明方法、可執行搜尋 |
 | `NetSec/Iptables.lean` | `iptables-save` 讀取器與 Lean 原始碼產生器 |
 | `scripts/GenConfig.lean` | 命令列入口 |
 | `scripts/TestIptables.lean` | 讀取器的回歸檢查，涵蓋第 9.2 節修正過的每個問題和介面的讀法 |
-| `scripts/CheckRules.lean` | 用一批真實規則集測讀取器（第 6.6 節） |
+| `scripts/CheckRules.lean` | 用一批真實規則集測讀取器，並列出遮蔽規則（第 6.6 節） |
 | `scripts/Batfish.lean`、`scripts/batfish_check.py` | 把模型翻成 Juniper SRX 設定，拿 Batfish 的答案比對（第 12 節） |
 | `examples/home.rules` | 範例設定 |
 | `NetSec/Examples/HomeConfig.lean` | 由範例設定產生的模型，不要手改 |
@@ -195,6 +196,26 @@ iptables-save 規則檔
 ### 4.6 `ipv4` 的防呆
 
 `ipv4 a b c d` 會在寫下位址時用 `decide` 檢查四個數字都小於 256。沒有這個檢查的話，`BitVec.ofNat` 會把 `1.2.3.300` 默默變成 `1.2.4.44`，定理談的就是另一個位址了。
+
+### 4.7 遮蔽規則（`Shadowing.lean`，里程碑 1.4）
+
+如果前面的規則加起來，已經涵蓋某條規則能比對到的所有封包，這條規則就永遠輪不到，刪掉也不會改變結果。Batfish 的 `filterLineReachability` 找的就是這種規則。完全比對不到封包的規則（例如同時要求 TCP 和 UDP）也算在內。
+
+- `covers fuel pre r`：檢查 `pre` 是否涵蓋 `r`，每一路往下最多切 `fuel` 層（盒子見下段）。
+- `eval_erase_of_covers`：`covers fuel pre r` 成立時，把 `r` 從 `pre ++ r :: post` 刪掉，每個封包、每個 oracle 的結果都不變。
+- `shadowed rs`：依序檢查每條規則，標出被「前面留下的規則」涵蓋的那些。
+- `eval_unflagged_shadowed`：把標出的規則全部刪掉，剩下的規則和原本的結果完全相同。
+
+**怎麼檢查涵蓋：** 把封包的集合看成一個「盒子」，每個欄位各有一個範圍。位址和埠是一段數字區間；協定、連線狀態和介面則是「某一個值」，或「除了這幾個值以外都可以」。`Match.evalBox` 用三值邏輯判斷規則在盒子上的結果：盒子裡全部符合是 `true`，全部不符合是 `false`，兩種都有就是 `unknown`。遇到下面兩種情況，這個盒子就檢查完了：`r` 在整個盒子上一定不符合，或前面有一條規則在整個盒子上一定符合。否則就在某個還沒決定的條件的邊界，把盒子切成兩半，分別再檢查。
+
+**切的順序決定速度：** 先只照 `r` 自己的條件切，切到這些條件再也切不開盒子，才去看前面的規則，這時也先丟掉在盒子上一定不符合的規則。`evalBox` 遇到 `and` 和 `or` 時先算右邊。讀取器把 `RETURN` 留下的前提放在左邊、規則自己的條件放在右邊，前提可能長達兩千多個條件，右邊已經決定結果時就不必算它。`shadowed` 給每條規則的切割層數上限，是「已留下的規則加上 `r`」的條件數的兩倍再加一，用完就回答 `false`。這個上限只限制每一路往下切幾層，不限制盒子的總數，所以大檔案仍然很慢。這三點加上之後，TUM 2015-05-13 那份的前 800 條從 31 分鐘降到 3.5 秒，加速前後標出的 210 條完全相同；整份 4,400 到 5,200 條仍要 3 到 50 分鐘（第 6.6 節）。
+
+**為何只證明「涵蓋」這一邊：** `covers` 回答 `true` 時有證明（`covers_sound`），回答 `false` 時沒有。`opaque` 條件在盒子上永遠是 `unknown`，三值邏輯也看不出「`c` 或非 `c`」一定成立，所以有些確實被涵蓋的規則會漏掉。漏掉只會讓結果保守，不會讓人刪錯規則。
+
+**要注意的地方：**
+
+- 模型把 `opaque` 條件當成「封包在這一跳的性質」。但 `-m recent --set`、`quota`、`statistic --mode nth`、`hashlimit` 這類模組有副作用：封包經過規則時，就算最後沒有比對成功，也可能更新它們的狀態。被標出的規則如果用到這類模組，刪掉前要自己確認。
+- 自訂鏈會被展開到每個跳過去的地方，每一份分開檢查，所以真實規則集的報告以「路徑」為單位（第 6.6 節）。
 
 ## 5. 第二層：網路可達性與隔離（`Topology.lean`）
 
@@ -330,6 +351,23 @@ def Isolated (lts) (pre post : Packet → Prop) (src dst : Fin n) : Prop :=
 
 這次測試確認讀取器讀得進真實設定，而且看不懂的地方會報錯或變成 `opaque`。它沒有檢查讀出來的意思對不對。原本打算拿 Batfish 讀同一份檔案來比（`PLAN.md` 的 2.5），但 Batfish 讀不了這類規則（第 12.1 節），所以這一點仍然沒有獨立工具可以比對。
 
+**遮蔽規則（里程碑 1.4）：** `CheckRules.lean` 也對每個檔案的 INPUT 和 FORWARD 跑 `shadowed`（第 4.7 節），列出被標出的規則。自訂鏈會複製到每條跳進它的鏈裡，每一份分開檢查，所以結果用路徑表示：`l.15 > l.44` 是經由第 15 行的跳轉、走到第 44 行的那條規則。同一行可能有好幾條路徑。只有每條路徑都被標出，而且沒有未建模的鏈（例如 `OUTPUT`）跳進它所在的鏈，刪掉這一行才不會改變結果。
+
+| 項目 | 55 個一般檔案 | 8 個 TUM 檔案 |
+|---|---|---|
+| 讀得進來 | 51 | 8 |
+| 有規則被標出的檔案 | 16 | 8 |
+| 被標出的路徑 | 957 | 9,155 |
+| 出現在這些路徑上的行 | 84 | 8,116 |
+| 每條路徑都被標出、可以刪掉的行 | 53（13 個檔案） | 285 |
+| 檢查時間 | 共 5.8 秒 | 每份 3 到 50 分鐘，共 2.7 小時 |
+
+把被標出的路徑全部刪掉，結果不變，這由 `eval_unflagged_shadowed` 保證（前提是讀取器展開得對，第 6.1 節）。「可以刪掉的行」那一列沒有證明：它是另外用一支腳本，把路徑整理成行、再檢查跳轉而得到的。
+
+- **psa 2016-07-07：** 第 21、25 行和第 13、14 行一模一樣（`--dport 22`、`--dport 80`），重複的兩行永遠輪不到。
+- **memphis：** 第 44 行是一條 ACCEPT，排在第 43 行的 `-j filter_DEFAULT` 後面。`filter_DEFAULT` 最後一條是 `-j DROP`（第 26 行），封包進去就出不來，所以到不了第 44 行。
+- **TUM：** 被標出的路徑大多是「這條規則在這條路徑上不可能符合」。例如 FORWARD 第 162 行把目的地是多播（`224.0.0.0/4`）的封包送進 `filter_96`，而 `filter_96` 的 157 條規則裡有 136 條只收單播目的地，這些規則經過第 162 行時全部被標出。同一批規則經過第 161 行時仍然有效，不能刪；這就是 8,116 行裡只有 285 行能刪的原因。能刪的行有兩類。一類是重複的來源網段，例如 2015-05-13 那份的第 302 行和第 296 行相同；同一網段的 tcp 規則也重複了，但 tcp 規則帶著 `--tcp-flags`，每次出現都是不同的 `opaque`（第 6.4 節），所以沒被標出。另一類和 memphis 一樣：`filter_108` 在第 893 行跳進 `filter_DEFAULT`，後面的第 894 到 909 行都輪不到。
+
 重跑的方法：把那 63 個檔案下載到任一資料夾，再把路徑交給 `scripts/CheckRules.lean`。
 
 ## 7. 範例：家用路由器（`Examples/Home.lean`）
@@ -402,16 +440,16 @@ VPN 的三個定理共用一個不變量 `vpnInv`。VPN 封包的區域是 `[10,
 5. **拓撲符合真實接線。** `net` 的 `link` 和 `ifaces` 是手寫的，要確認每個位置接在對的介面上，也要接受「接收位置是終點」的假設（第 7 節）。
 6. **模型與真實 iptables 的差距在可接受範圍。** 已知差距列在第 10 節。
 
-## 9. 檢查紀錄（2026-11-24、2026-12-06）
+## 9. 檢查紀錄（2026-11-24、2026-12-06、2026-12-07）
 
-第一次逐項檢查了 Lean 本身的漏洞、定理敘述和讀取器。完成介面建模（`PLAN.md` 的 2.6）後，又請一個沒看過開發過程的審查者獨立審查，依它的回報修正了四個問題（9.2 表格從 `ifaces` 預設值那一列開始的四列），再把下面的檢查全部重跑一次。最後用 63 份真實規則集測試讀取器（第 6.6 節），之後又做了一次獨立審查，修正結果是表格最後四列。完成 Batfish 對照（第 12 節）後再審查一次，修正寫在 12.2 到 12.4 節。
+第一次逐項檢查了 Lean 本身的漏洞、定理敘述和讀取器。完成介面建模（`PLAN.md` 的 2.6）後，又請一個沒看過開發過程的審查者獨立審查，依它的回報修正了四個問題（9.2 表格從 `ifaces` 預設值那一列開始的四列），再把下面的檢查全部重跑一次。最後用 63 份真實規則集測試讀取器（第 6.6 節），之後又做了一次獨立審查，修正結果是表格最後四列。完成 Batfish 對照（第 12 節）後再審查一次，修正寫在 12.2 到 12.4 節。完成 1.3 和 1.4 後，又請一個沒看過開發過程的審查者審查這兩版，修正是 9.2 表格最後五列，下面的檢查也全部重跑。
 
 ### 9.1 Lean 層面：檢查過、沒有問題
 
 - 全專案沒有 `sorry`、`admit`、自訂 `axiom`、`native_decide`、`implemented_by`、`extern`、`unsafe`、`partial`、`set_option`、自訂 `macro`／`notation`／`instance`。
 - 所有定理的 `#print axioms` 只有三個標準公理，`canReach_of_tr` 連公理都沒用。
 - `lake env leanchecker` 在 Lean 核心裡重新重播所有 NetSec 宣告。
-- 用 `leanexport` 匯出主要定理和所有依賴，交給獨立實作的型別檢查器 `nanoda`（Rust 寫的，不共用 Lean 核心的程式碼），4829 個宣告全部通過。
+- 用 `leanexport` 匯出主要定理和所有依賴，交給獨立實作的型別檢查器 `nanoda`（Rust 寫的，不共用 Lean 核心的程式碼），5015 個宣告全部通過。
 - 比對用的 `==` 都是合法的相等判斷（`LawfulBEq`）；介面名稱的比較用 `decide`，核心可以直接算出結果。
 - 故意改壞七個地方，確認每一處都會被抓到，改回後再確認全部通過：`-o` 誤讀成進入介面、訪客規則改成可以往 `lan0` 出去、讀取器把 `-i` 和 `-o` 對調、上界近似忽略介面、DNAT 看得到出口介面、VPN 規則拿掉 NAS 位址 `-d 192.168.1.10/32`、FORWARD 加上 `-o wg0 -j ACCEPT`。第一、二、六、七個讓 `Home.lean` 編譯失敗，第三個讓讀取器檢查失敗，第四、五個讓 `isolated_of_upper` 的證明失敗。
 - Batfish 對照（第 12 節）也故意改壞四處，每次只改一處，都被抓到，改回後又回到 0 個不一致：
@@ -419,6 +457,7 @@ VPN 的三個定理共用一個不變量 `vpnInv`。VPN 封包的區域是 `[10,
   - 模型把 `-m limit` 當成超過上限：四個方向連路由器四個位址的 ICMP 都對不上（16 個）。
   - 翻譯讓外網連得到 VPN 用戶：7 條流量對不上，搜尋「外網送不到 VPN 用戶」也不一致（共 8 個）。
   - 把 opaque 條件對到錯的規則：`Batfish.lean` 編譯失敗，腳本印出 Lean 的錯誤訊息後停下。
+- 1.3 和 1.4 也故意改壞 21 處，每次只改一處，全部被抓到，改回後再確認全部通過。其中 16 處讓證明失敗，例如 `isKnown` 把 `opaque` 當成已知、位址區間的上界多算一個、`noCt` 漏掉 `untracked`、`shadowed` 把沒被涵蓋的規則也從「留下的規則」拿掉。另外 5 處只影響「從哪裡切」，證明照樣成立，但 `decide` 範例會失敗，例如切點少算 1、切割次數上限改成 1。
 
 ### 9.2 發現並修正的問題
 
@@ -447,8 +486,13 @@ VPN 的三個定理共用一個不變量 `vpnInv`。VPN 封包的區域是 `[10,
 | 讀取器 | `-g` 和舊版網路遮罩一律報錯，`igmp`、`ipv6` 不認得 | 真實檔案讀不進來，或條件變成 `opaque` | 照 iptables 的語義支援（第 6.6 節） |
 | 讀取器 | 同一條規則寫了兩個目標（`-j A -g B`）時，後一個被默默忽略 | 規則被部分忽略 | 報錯 |
 | 文件 | 快速開始寫的是本機路徑 | 別人照著做會失敗 | 改成 `git clone` 後進入 `netsec-lean` |
+| 語義 | 連線狀態只有四種，少了 UNTRACKED（`raw` 表用 `-j NOTRACK` 標記的封包） | 前面列完四種狀態後，最後的 DROP 會被判成永遠輪不到，刪掉就放行未追蹤的封包。真實規則集 sargon 的第 49 行因此被標出，但封包未被追蹤時它仍會生效 | `CtState` 加上 `untracked`，讀取器認得 `--ctstate UNTRACKED` |
+| 1.4 | 遮蔽報告印的是一串位置，但沒有定理約束它，位置算錯時證明照樣通過 | 報告可能指向別條規則 | 改成每條規則一個旗標，刪除定理 `eval_unflagged_shadowed` 直接談這串旗標 |
+| 1.4 | 自訂鏈展開後每一份分開檢查，報告卻只寫原始行號 | 只在某條路徑上被遮蔽的規則，刪掉原始那一行會影響其他路徑 | 報告列出整條路徑；要每條路徑都被標出才能刪（第 6.6 節） |
+| 文件 | 「刪掉不影響結果」沒提有副作用的模組 | 刪掉 `-m recent --set` 這類規則，會改變後面規則的比對結果 | 寫進第 4.7 節 |
+| 效能 | 每切一次盒子，都重新篩選全部前面的規則、重算切點 | TUM 的規則集跑不完，前 200 條就要 200 秒 | 改變切的順序（第 4.7 節），前 800 條從 31 分鐘降到 3.5 秒，標出的規則和加速前相同；整份每份 3 到 50 分鐘跑完 |
 
-上面每個讀取器問題都先用小檔案重現，修正後再跑一次，確認現在要嘛翻譯正確、要嘛報錯。這些案例、介面的六種讀法（一般名稱、`-i +`、`eth+`、`! -i +`、`! -i eth+`、含引號的名稱），以及真實規則集找出的缺口，都收進 `scripts/TestIptables.lean`，目前 27 項全部通過。故意拿掉 `-g` 的前提條件 `¬m`，對應的案例會失敗。
+上面每個讀取器問題都先用小檔案重現，修正後再跑一次，確認現在要嘛翻譯正確、要嘛報錯。這些案例、介面的六種讀法（一般名稱、`-i +`、`eth+`、`! -i +`、`! -i eth+`、含引號的名稱），以及真實規則集找出的缺口，都收進 `scripts/TestIptables.lean`，目前 28 項全部通過。故意拿掉 `-g` 的前提條件 `¬m`，對應的案例會失敗。
 
 ## 10. 已知限制
 
@@ -463,6 +507,7 @@ VPN 的三個定理共用一個不變量 `vpnInv`。VPN 封包的區域是 `[10,
 - **只支援 IPv4。** WireGuard 通道若也承載 IPv6，`ip6tables` 要有同樣的政策，VPN 的定理才有意義。
 - **`443#16` 這類字面值超出範圍時會默默取餘數。** 讀取器產生的檔案不會有這個問題，手寫時要注意。
 - **讀取器只確認過讀得進來：** 63 份真實規則集有 59 份讀得進來（第 6.6 節），但讀出來的意思還沒有和獨立工具比對過。Batfish 讀不了這類規則，只能比對模型的語義（第 12 節）。
+- **遮蔽偵測只證明「找到的」：** 被標出的規則一定可以刪，沒被標出的不一定會生效（第 4.7 節）。規則用到有副作用的模組時，刪除前要自己確認。報告以路徑為單位，同一行要在每條路徑都被標出才能刪（第 6.6 節）。
 - **常見但沒建模的條件：** TCP 旗標、來源 MAC、來源埠、ICMP 類型都是 `opaque`，在真實規則集裡占了大多數（第 6.6 節）。
 
 ## 11. 新增一個定理的步驟

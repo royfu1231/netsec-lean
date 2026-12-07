@@ -156,6 +156,7 @@ def ctOf (line : Nat) (s : String) : P Match :=
   | "ESTABLISHED" => pure (.ct .established)
   | "RELATED" => pure (.ct .related)
   | "INVALID" => pure (.ct .invalid)
+  | "UNTRACKED" => pure (.ct .untracked)
   | _ => opaqueOf line s!"--ctstate {s}"
 
 def protoNumbers : List (String × Nat) :=
@@ -382,6 +383,7 @@ def showCt : CtState → String
   | .established => ".established"
   | .related => ".related"
   | .invalid => ".invalid"
+  | .untracked => ".untracked"
 
 def showMatch : Match → String
   | .any => ".any"
