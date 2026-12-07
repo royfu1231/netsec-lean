@@ -1,67 +1,77 @@
-# NetSec 實作計畫：封包過濾語義與網路隔離證明
+# NetSec implementation plan: packet filter semantics and network isolation proofs
 
-這個專案對應研究報告第 07 節的 MVP，建立在 CSLib 之上。目標是兩件事：
+This project builds the MVP described in section 07 of the research report, on top of CSLib. It has two goals:
 
-1. 證明「近似後的防火牆模型」對真實防火牆是安全的（第一項）。
-2. 用這個近似模型，證明真實網路設定下的隔離性質（第二項）。
+1. Prove that the approximate firewall model is safe with respect to the real firewall (Part 1).
+2. Use the approximate model to prove isolation properties of real network configurations (Part 2).
 
-## 環境
+A Chinese version of this plan is in `PLAN.zh-TW.md`.
 
-- Lean `v4.37.0-rc1`、CSLib commit `7c65eec`（2026-11-23），兩者都鎖定在 `lean-toolchain` 和 `lakefile.toml`。
-- 建置：在 `netsec` 資料夾執行 `lake build`。第一次要先 `lake exe cache get` 下載 Mathlib 快取。
-- 讀入防火牆設定：`lake env lean --run scripts/GenConfig.lean <規則檔> <命名空間> <輸出.lean>`，例如 `examples/home.rules` 產生 `NetSec/Examples/HomeConfig.lean`。只給規則檔時只印統計，不寫檔。
-- 用真實規則集測讀取器：`lake env lean --run scripts/CheckRules.lean <規則檔>...`，一次讀很多個檔，列出讀不進來的原因和最常變成 `opaque` 的條件。
-- 升級 CSLib 時，`lean-toolchain` 要一起換成 CSLib 的版本。
+## Environment
 
-## 每個里程碑的驗收標準
+- Lean `v4.37.0-rc1` and CSLib commit `7c65eec` (2026-11-23), both pinned in `lean-toolchain` and `lakefile.toml`.
+- Build: run `lake build` in the `netsec` folder. The first time, run `lake exe cache get` to download the Mathlib cache.
+- Read a firewall configuration: `lake env lean --run scripts/GenConfig.lean <rules file> <namespace> <output.lean>`. For example, `examples/home.rules` produces `NetSec/Examples/HomeConfig.lean`. Given only the rules file, it prints statistics and writes nothing.
+- Test the reader on real rule sets: `lake env lean --run scripts/CheckRules.lean <rules file>...` reads many files at once. It lists why a file could not be read and which conditions most often became `opaque`.
+- When upgrading CSLib, switch `lean-toolchain` to CSLib's version at the same time.
 
-- 檔案中沒有 `sorry`。
-- `#print axioms <定理>` 只出現 `propext`、`Classical.choice`、`Quot.sound`。用到 `bv_decide` 的定理還會多一個 `Lean.ofReduceBool`（代表信任 Lean 編譯器），必須在定理的說明裡註明。
-- 每個新定義至少附一個 `example ... := by decide`，確認它在具體封包上算得出預期結果。
-- 隔離定理要附「不是空泛成立」的檢查：前提條件有具體封包滿足，來源和目的地之間也確實有路可走。
-- `lakefile.toml` 關閉了 `autoImplicit`，定理裡拼錯的名稱會直接報錯，不會被悄悄當成任意變數。
-- 重大修改後用兩個獨立檢查器重跑：`lake env leanchecker <模組>`，以及 `leanexport` 匯出後交給 `nanoda_bin`（做法見 `README.md`）。
+## Acceptance criteria for every milestone
 
-## 第一項：封包過濾語義（`NetSec/PacketFilter.lean`）
+- No file contains `sorry`.
+- `#print axioms <theorem>` shows only `propext`, `Classical.choice` and `Quot.sound`. A theorem that uses `bv_decide` also shows `Lean.ofReduceBool`, which means trusting the Lean compiler; the theorem's doc string must say so.
+- Every new definition comes with at least one `example ... := by decide` that checks it computes the expected result on a concrete packet.
+- Every isolation theorem comes with a check that it does not hold vacuously: a concrete packet satisfies the precondition, and a path does exist between the source and the destination.
+- `lakefile.toml` turns off `autoImplicit`, so a misspelled name in a theorem is an error instead of silently becoming an arbitrary variable.
+- After a major change, rerun the two independent checkers: `lake env leanchecker <module>`, and `nanoda_bin` on the output of `leanexport` (see `README.md` for how).
 
-目前已有：封包（含連線狀態欄位 `ct`）、每一跳的介面（`Ifaces`，給 `-i`、`-o` 用）、規則、第一條符合即生效的語義（`eval`）、三值語義（`Match.eval3`）、上下界近似（`evalApprox`）、DNAT（`Dnat`、`dnatEval`、`dnatUpper`），以及訪客網路的範例。
+## Part 1: packet filter semantics (`NetSec/PacketFilter.lean`)
 
-| 里程碑 | 內容 | 做法 | 規模 |
+Already in place: packets (including the connection-state field `ct`), the interfaces of each hop (`Ifaces`, for `-i` and `-o`), rules, first-match semantics (`eval`), three-valued semantics (`Match.eval3`), upper and lower approximations (`evalApprox`), DNAT (`Dnat`, `dnatEval`, `dnatUpper`), and the guest-network example.
+
+| Milestone | Content | Approach | Size |
 |---|---|---|---|
-| 1.1（已完成） | `Match.eval3_infoLE`：三值語義給出確定答案時，跟任何 oracle 的結果一致 | 對 `Match` 做歸納。`not` 用 CSLib 的 `Value.InfoLE.compl` 和 `Value.ofBool_not`，`and` 用 `Value.InfoLE.inf` 和 `Value.ofBool_and` | 小 |
-| 1.2（已完成） | `upper_sound`、`lower_sound`：上界涵蓋真實接受的封包，下界只接受真實一定接受的封包 | 對規則串列做歸納，依 `eval3` 的三種值分情況，套用 1.1 | 小 |
-| 1.3（已完成） | 精確性：規則裡沒有 `opaque` 條件時，上界、下界和真實語義三者相同 | 先定義 `Match.isKnown`，證明它成立時 `eval3` 等於 `Value.ofBool (eval ..)`，再對規則歸納得到 `evalApprox_of_isKnown` | 小 |
-| 1.4（已完成） | 遮蔽規則偵測：找出永遠不會生效的規則，並證明刪掉它不影響結果 | 把封包集合當成盒子，用三值邏輯判斷規則在盒子上的結果，一路切到每一塊都有答案（`covers`）。證明 `covers` 回答 `true` 時刪掉不影響 `eval`（`eval_erase_of_covers`），再推廣到整串規則的旗標（`eval_unflagged_shadowed`）。功能對應 Batfish 的 `filterLineReachability` | 中 |
-| 1.5（已完成） | 讀入 `iptables-save` 的子集，轉成 `List Rule` | `NetSec/Iptables.lean` 讀入 `filter` 的 INPUT、FORWARD 和 `nat` 的 PREROUTING，自訂鏈直接展開（`-j` 和 `-g` 都是），`RETURN` 轉成後續規則的前提條件。`scripts/GenConfig.lean` 把結果印成 Lean 原始碼，每條規則上方附來源行號與原文，定理只依賴這份產出檔，所以解析器不在信任範圍內，但產出檔要人工對照原始規則。`-i`、`-o` 轉成介面比對（2.6）；看不懂的條件（`eth+` 這類介面前綴、`--sport`、其他模組選項）轉成 `opaque`；會改變結果又無法建模的語法（未知目標、DNAT 範圍、不連續的網路遮罩）一律報錯並附行號，不會靜默丟掉。其他內建鏈與資料表（例如 `nat POSTROUTING` 的 MASQUERADE、`mangle`）列在產出檔的「未建模」清單。真實規則集測試：Diekmann 公開的 `net-network` 裡 63 份 IPv4 規則集，乾淨的 59 份全部讀得進來，另外 4 份混了複製貼上的文字或匿名化佔位字，都在出錯的那一行報錯。過程中補上 `-g`、舊式網路遮罩、反向埠範圍（照核心讀成空範圍）和 `igmp`、`ipv6`。結果見 `README.md` 第 6.6 節。這只確認讀得進來，讀出來的意思要靠 2.5 比對 | 中 |
+| 1.1 (done) | `Match.eval3_infoLE`: when the three-valued semantics gives a definite answer, it agrees with every oracle | Induction on `Match`. `not` uses CSLib's `Value.InfoLE.compl` and `Value.ofBool_not`; `and` uses `Value.InfoLE.inf` and `Value.ofBool_and` | Small |
+| 1.2 (done) | `upper_sound`, `lower_sound`: the upper approximation accepts every packet that the real firewall accepts, and the lower approximation accepts only packets that the real firewall surely accepts | Induction on the rule list, by cases on the three values of `eval3`, using 1.1 | Small |
+| 1.3 (done) | Exactness: when no rule has an `opaque` condition, the upper approximation, the lower approximation and the real semantics are the same | First define `Match.isKnown`, and prove that when it holds, `eval3` equals `Value.ofBool (eval ..)`. Induction on the rules then gives `evalApprox_of_isKnown` | Small |
+| 1.4 (done) | Shadowed-rule detection: find the rules that can never take effect, and prove that deleting them does not change the result | Treat sets of packets as boxes, use three-valued logic to decide what a rule does on a box, and keep cutting until every piece has an answer (`covers`). Prove that when `covers` answers `true`, deleting the rule does not change `eval` (`eval_erase_of_covers`). Then extend this to the flags for a whole rule list (`eval_unflagged_shadowed`). Batfish's `filterLineReachability` does the same job | Medium |
+| 1.5 (done) | Read a subset of `iptables-save` into a `List Rule` | `NetSec/Iptables.lean` reads the INPUT and FORWARD chains of `filter` and PREROUTING of `nat`. User chains are expanded in place (for both `-j` and `-g`), and `RETURN` becomes a precondition on the rules after it. `scripts/GenConfig.lean` prints the result as Lean source, with the source line number and the original text above each rule. The theorems depend only on this generated file, so the parser is outside the trusted base, but the generated file has to be compared with the original rules by hand. `-i` and `-o` become interface matches (2.6). Conditions that the reader does not understand (interface prefixes such as `eth+`, `--sport`, other module options) become `opaque`. Syntax that would change the result but cannot be modelled (unknown targets, DNAT ranges, non-contiguous netmasks) is always rejected with its line number, never silently dropped. Other built-in chains and tables (such as MASQUERADE in `nat POSTROUTING`, and `mangle`) are listed in the generated file's "not modelled" list. Real rule sets: Diekmann's public `net-network` collection has 63 IPv4 rule sets, and all 59 clean ones are read. The other 4 contain pasted text or anonymisation placeholders, and each is rejected at the line that is wrong. Along the way, support was added for `-g`, old-style netmasks, reversed port ranges (read as empty ranges, as the kernel does), `igmp` and `ipv6`. The results are in `README.md` section 6.6. This only shows that the files can be read; whether the reader gets the meaning right is left to the comparison in 2.5 | Medium |
 
-## 第二項：網路可達性與隔離（`NetSec/Topology.lean`）
+## Part 2: network reachability and isolation (`NetSec/Topology.lean`)
 
-目前已有：網路結構（`Net`，含每個位置的 DNAT 表和每一跳的介面）、以 CSLib `LTS` 表示的語義（`Net.lts`，由 `Semantics` 決定每一跳 `a → c` 的接受與改寫）、真實與上界兩種語義、隔離的定義（`Isolated`）、可執行的有界搜尋（`Net.reachK`）、用「位置加封包」不變量證隔離的 `isolated_of_invariant`，以及兩個範例：四個節點的玩具網路（`Topology.lean`）和從 `iptables-save` 讀入的家用路由器（`Examples/Home.lean`，13 個位置）。
+Already in place:
 
-模型不處理路由：封包可以走任何過濾器放行的連結。這只會多出路徑，所以隔離定理仍然成立，但搜尋找到的路徑在真實網路不一定存在。家用路由器範例把每個網段拆成「送出」和「接收」兩個位置代替路由表，代價是假設接收位置是終點：收到封包的主機不會原封不動再轉送出去。這個假設會排除一些路徑（例如經網際網路上的主機中繼、再轉埠進來），細節見 `README.md` 第 7 節。
+- the network structure (`Net`, with a DNAT table at each location and the interfaces of each hop);
+- the semantics as a CSLib `LTS` (`Net.lts`, where a `Semantics` decides what each hop `a → c` accepts and how it rewrites);
+- the real and the upper semantics;
+- the definition of isolation (`Isolated`);
+- an executable bounded search (`Net.reachK`);
+- `isolated_of_invariant`, which proves isolation from an invariant on locations and packets;
+- two examples: a toy network with four nodes (`Topology.lean`), and a home router read from `iptables-save` (`Examples/Home.lean`, 13 locations).
 
-| 里程碑 | 內容 | 做法 | 規模 |
+Routing is not modelled: a packet may take any link that the filters allow. This only adds paths, so the isolation theorems still hold, but a path that the search finds may not exist in the real network. Instead of a routing table, the home router example splits every subnet into a "sending" location and a "receiving" location. The price is assuming that a receiving location is an end point: a host that receives a packet does not forward it unchanged. This assumption rules out some paths, such as relaying through a host on the internet and coming back in through a port forward; see `README.md` section 7 for details.
+
+| Milestone | Content | Approach | Size |
 |---|---|---|---|
-| 2.1（已完成） | `canReach_of_tr`、`isolated_of_upper`：在上界模型證明的隔離，在真實網路 `Net.real` 也成立。`Net.real` 讓每一跳各自決定 opaque 條件的真假，涵蓋時間、流量限制這類每一跳都可能不同的條件 | 對 CSLib 的 `LTS.MTr` 做歸納得到單調性，再接上 1.2 的 `upper_sound` | 小 |
-| 2.2（已完成） | `reachK_sound`、`reachK_complete`：可執行搜尋找到的路徑都是真的；在不改寫封包的前提下，`n` 步內找得到所有路徑 | 正確性對 `k` 做歸納。完整性是第二項最難的部分：先證最短路徑不會重複經過同一個位置，再用鴿籠原理（Mathlib 的 `Fintype.exists_ne_map_eq_of_card_lt`）得出步數上界 | 中到大 |
-| 2.3（已完成） | 報告中的三個情境：訪客網路能否連到 NAS、外網能否進入管理介面、VPN 是否越權 | 用 `isolated_of_invariant`：圈出封包可能到達的位置（「區域」），證明封包在每一跳和每次改寫後都留在區域內，而目的地不在區域內，不需要搜尋或 `bv_decide`。區域在連結上封閉這件事用 `decide` 檢查，出口那一跳再用過濾器證明會被丟掉，或只放行允許的封包。`Examples/Home.lean` 從 `examples/home.rules` 讀入設定後證了五件事：訪客的新連線完全到不了主網段（`guest_lan_isolated`，含轉埠，也不管訪客填什麼來源位址）、外網的新 TCP 連線進不了路由器本身（`wan_router_isolated`，同樣不依賴來源位址）、轉埠確實能到 NAS（`port_forward_reaches`），以及一個發現：路由器對整個網際網路開放 DNS（`dns_open_to_wan`，用下界近似證明，對任何 opaque 條件都成立），還有 VPN 不越權：VPN 用戶的新連線到了主網段，一定是連 NAS 的 443 或 445（`vpn_lan_least_privilege`），也到不了路由器的 TCP 服務和訪客網段（`vpn_router_isolated`、`vpn_guest_isolated`）；反方向，網際網路、訪客和主網段都無法對 VPN 用戶發起新連線（`vpn_clients_isolated`）。VPN 的出口那一跳只放行特定封包，所以不變量除了區域，也記下「到了主網段的封包長什麼樣」，三個 VPN 定理共用這個不變量（`vpnInv`）。有多條路徑、各自經過不同過濾、找不到簡單不變量時，才改用 `reachK` 搭配 `bv_decide` | 中 |
-| 2.4（已完成） | DNAT／轉埠 | 改寫改成「可能結果的串列」：真實語義只有一個結果，上界近似在條件未知時同時保留改寫前後兩種封包。`dnat_upper_sound` 證明上界包含真實結果，`isolated_of_upper` 因此對 DNAT 仍然成立。隔離用 `isolated_of_invariant` 證，不需要步數上界。還沒做：有改寫時 `reachK` 的完整性（`reachK_complete` 目前只涵蓋不改寫的情形） | 大 |
-| 2.5（已完成，範圍縮小） | 與 Batfish 對照 | 原本要把同一份規則交給 Batfish。實測 Batfish 2026.08.27 讀不了：帶 `-m` 的規則整條丟掉，跳轉和 `RETURN` 跳過，`filter` 表沒有掛到任何介面（README 第 12.1 節）。所以改成比對語義：`scripts/Batfish.lean` 把 `HomeConfig` 翻成 Juniper SRX 設定（每個介面一個區域，FORWARD 變成區域間的安全政策，INPUT 變成介面的輸入過濾器，DNAT 變成目的位址 NAT），`scripts/batfish_check.py` 逐條比對 288 條流量，再用 Batfish 搜尋所有封包對照六個隔離定理，結果完全一致。讀取器因此仍然沒有獨立工具可以比對；兩邊用的是同一份解析結果 | 中 |
-| 2.6（已完成） | 介面建模（`-i`、`-o`） | `Net.ifaces a c` 給每一跳 `a → c` 標上進出介面，`Match.iif`、`Match.oif` 逐跳比對，`Semantics` 的接受與改寫因此改成看「哪一跳」而不是「哪個位置」。解析器把 `-i x`、`-o x` 轉成介面比對，`-i +` 視為任何介面；`eth+` 這類前綴仍是 `opaque`（升級方向：Diekmann 的介面代數）。家用範例改用 `-i lo`、`-i lan0`、`! -i guest0` 寫規則，隔離定理不再需要「來源位址可信」的假設。`ifaces` 沒有預設值，DNAT 只看進入介面 | 中 |
+| 2.1 (done) | `canReach_of_tr`, `isolated_of_upper`: isolation proved on the upper approximation also holds in the real network `Net.real`. In `Net.real`, every hop decides for itself whether each opaque condition holds. This covers conditions such as time and rate limits, which may differ from hop to hop | Induction on CSLib's `LTS.MTr` gives monotonicity; then apply `upper_sound` from 1.2 | Small |
+| 2.2 (done) | `reachK_sound`, `reachK_complete`: every path that the executable search finds is real, and when packets are not rewritten, `n` steps find every path | Soundness is by induction on `k`. Completeness is the hardest part of Part 2: first prove that a shortest path never visits the same location twice, then get the bound on the number of steps from the pigeonhole principle (Mathlib's `Fintype.exists_ne_map_eq_of_card_lt`) | Medium to large |
+| 2.3 (done) | The three scenarios in the report: can the guest network reach the NAS, can the outside reach the admin interface, and does the VPN give more access than it should | Use `isolated_of_invariant`. Mark out the locations that a packet may reach (a "region"), prove that the packet stays in the region after every hop and every rewrite, and check that the destination is outside the region. This needs no search and no `bv_decide`. A `decide` checks that the region is closed under the links. For the hop that leaves the region, the proof shows that the filter drops the packet, or lets through only allowed packets. `Examples/Home.lean` reads its configuration from `examples/home.rules` and proves five things. (1) New connections from guests never reach the main LAN (`guest_lan_isolated`), port forwards included and whatever source address the guest uses. (2) New TCP connections from outside never reach the router itself (`wan_router_isolated`), also whatever the source address. (3) The port forward does reach the NAS (`port_forward_reaches`). (4) A finding: the router serves DNS to the whole internet (`dns_open_to_wan`). It is proved with the lower approximation, so it holds however the opaque conditions turn out. (5) The VPN gives no extra access. A new connection from a VPN user that reaches the main LAN always goes to port 443 or 445 on the NAS (`vpn_lan_least_privilege`). VPN users cannot reach the router's TCP services or the guest network (`vpn_router_isolated`, `vpn_guest_isolated`). In the other direction, the internet, guests and the main LAN cannot open new connections to VPN users (`vpn_clients_isolated`). The VPN's exit hop lets only certain packets through, so besides the region, the invariant also records what the packets that reach the main LAN look like. The three VPN theorems share this invariant (`vpnInv`). `reachK` with `bv_decide` is the fallback for when several paths go through different filters and no simple invariant can be found | Medium |
+| 2.4 (done) | DNAT and port forwarding | A rewrite now returns a list of possible results. The real semantics has exactly one; when a condition is unknown, the upper approximation keeps the packet both before and after the rewrite. `dnat_upper_sound` proves that the upper approximation contains the real result, so `isolated_of_upper` still holds with DNAT. Isolation is proved with `isolated_of_invariant`, which needs no bound on the number of steps. Not done yet: completeness of `reachK` with rewriting (`reachK_complete` only covers the case without rewriting) | Large |
+| 2.5 (done, reduced scope) | Comparison with Batfish | The plan was to give Batfish the same rules. In practice Batfish 2026.08.27 cannot read them: it drops every rule with `-m`, skips jumps and `RETURN`, and attaches the `filter` table to no interface (`README.md` section 12.1). So the semantics are compared instead. `scripts/Batfish.lean` translates `HomeConfig` into a Juniper SRX configuration: one zone per interface, FORWARD becomes security policies between zones, INPUT becomes an input filter on each interface, and DNAT becomes destination NAT. `scripts/batfish_check.py` compares 288 flows one by one. It then uses Batfish's search over all packets to check the six isolation theorems. Everything agrees. The reader still has no independent tool to compare with, because both sides use the same parse result | Medium |
+| 2.6 (done) | Interface modelling (`-i`, `-o`) | `Net.ifaces a c` labels each hop `a → c` with its input and output interfaces, and `Match.iif` and `Match.oif` are checked hop by hop. What a `Semantics` accepts, and how it rewrites, therefore depends on the hop rather than on the location. The parser turns `-i x` and `-o x` into interface matches and reads `-i +` as any interface. Prefixes such as `eth+` are still `opaque` (upgrade path: Diekmann's interface algebra). The home example now writes its rules with `-i lo`, `-i lan0` and `! -i guest0`, so the isolation theorems no longer assume that source addresses can be trusted. `ifaces` has no default value, and DNAT looks only at the input interface | Medium |
 
-## 順序
+## Order
 
-最快拿到第一個「真實設定下的隔離定理」的路線是 1.1 → 1.2 → 2.1 → 2.2 → 2.3。1.3、1.4、1.5、2.4、2.5 可以在這條路線完成後再做，彼此獨立。
+The quickest route to the first isolation theorem about a real configuration is 1.1 → 1.2 → 2.1 → 2.2 → 2.3. After that route, 1.3, 1.4, 1.5, 2.4 and 2.5 can be done in any order; they do not depend on each other.
 
-目前進度：1.1、1.2、1.3、1.4、1.5、2.1、2.2、2.3、2.4、2.5、2.6 已完成。所有定理都沒有 `sorry`，`#print axioms` 只出現三個標準公理。還沒做的是有 DNAT 時 `reachK` 的完整性。
+Progress: 1.1, 1.2, 1.3, 1.4, 1.5, 2.1, 2.2, 2.3, 2.4, 2.5 and 2.6 are done. No theorem uses `sorry`, and `#print axioms` shows only the three standard axioms. What remains is completeness of `reachK` with DNAT.
 
-## 刻意不在這兩項處理的部分
+## Deliberately left out of both parts
 
-- 連線追蹤（conntrack）：連線狀態是封包欄位 `ct`（Diekmann 的做法），所以定理談的是「新連線」（`ct = .new`）能否建立。連線表本身沒有建模；要精確建模，需要把連線表放進 LTS 的狀態，留待第三項之後。DNAT 對每個封包重新套用規則，回程方向與連線表記住的轉換都沒有建模，這只影響非 NEW 的封包。
-- SNAT／MASQUERADE、`mangle`、`raw`：沒有建模，解析器會在產出檔列出被略過的規則數。
-- 路由：沒有建模，見第二項開頭的說明。
-- 資訊流這類超性質（例如訪客能否推知 NAS 是否在線）：需要比較兩次執行，不是 `CanReach` 能表達的，另開題目。
+- Connection tracking (conntrack): the connection state is a packet field, `ct`, as in Diekmann's work. The theorems are therefore about whether a new connection (`ct = .new`) can be opened. The connection table itself is not modelled. Modelling it exactly would put the table into the LTS state, which is left for after Part 3. DNAT applies its rules to every packet afresh: neither the reply direction nor the translations that the connection table remembers are modelled. This only matters for packets that are not NEW.
+- SNAT, MASQUERADE, `mangle` and `raw`: not modelled. The parser lists in the generated file how many rules it skipped.
+- Routing: not modelled; see the start of Part 2.
+- Hyperproperties such as information flow (for example, whether a guest can tell if the NAS is online): these compare two runs, which `CanReach` cannot express. They are a separate topic.
 
-## 回饋 CSLib
+## Contributing back to CSLib
 
-完成 1.2 和 2.1 後，可以在 Lean Zulip 的 CSLib 頻道提案新增網路相關目錄。檔案已經採用 CSLib 的 module 寫法和 Apache 2.0 相容的依賴，搬移成本低。不要引入 GPL 系的套件（例如 `lean-relational-algebra`），否則無法併入 CSLib。
+After 1.2 and 2.1 are done, a new networking directory can be proposed in the CSLib channel on the Lean Zulip. The files already use CSLib's module style, and their dependencies are compatible with Apache 2.0, so moving them is cheap. Do not bring in GPL-licensed packages (such as `lean-relational-algebra`); otherwise the code cannot be merged into CSLib.
