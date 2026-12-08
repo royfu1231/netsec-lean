@@ -2,7 +2,7 @@
 
 This project reads an `iptables-save` firewall configuration and proves security properties of it in Lean, such as "the guest network cannot open connections into the main LAN". The Lean kernel checks each proof step by step. Nothing rests on testing or sampling.
 
-It builds on [CSLib](https://github.com/leanprover/cslib) and uses its labelled transition systems (`LTS`) and its three-valued logic (`Kleene.Value`). The milestones ahead are planned in `PLAN.md`. `README.zh-TW.md` is the Chinese version of this document.
+It builds on [CSLib](https://github.com/leanprover/cslib) and uses its labelled transition systems (`LTS`) and its three-valued logic (`Kleene.Value`). The milestones ahead are planned in `PLAN.md`, and `WALKTHROUGH.md` explains the Lean code module by module. `README.zh-TW.md` is the Chinese version of this document.
 
 ## Contents
 

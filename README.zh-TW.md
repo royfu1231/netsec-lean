@@ -2,7 +2,7 @@
 
 這個專案讀入一份 `iptables-save` 防火牆設定，再用 Lean 證明這份設定的安全性質，例如「訪客網路無法連進主網段」。證明由 Lean 的核心（kernel）逐步檢查，不靠測試、也不靠抽樣。
 
-這個專案建立在 [CSLib](https://github.com/leanprover/cslib) 之上，用到它的狀態轉移系統（`LTS`）和三值邏輯（`Kleene.Value`）。後續的里程碑規劃在 `PLAN.zh-TW.md`。英文版說明在 `README.md`。
+這個專案建立在 [CSLib](https://github.com/leanprover/cslib) 之上，用到它的狀態轉移系統（`LTS`）和三值邏輯（`Kleene.Value`）。後續的里程碑規劃在 `PLAN.zh-TW.md`，`WALKTHROUGH.zh-TW.md` 逐個模組解說 Lean 程式碼的邏輯。英文版說明在 `README.md`。
 
 ## 目錄
 
